@@ -22,7 +22,7 @@ from .transform import Compose, TRANSFORMS, split_pipeline
 from .collate import collate_fn, inseg_collate_fn
 
 # Dataset classes (register themselves)
-from .jaxtpc import JAXTPCDataset
+from .jaxtpc import JAXTPCDataset, production_files
 from .lucid import LUCiDDataset
 from .optical import OpticalDataset
 from .pilarnet import PILArNetH5Dataset
@@ -78,6 +78,7 @@ __all__ = [
     "collate_fn",
     "inseg_collate_fn",
     "JAXTPCDataset",
+    "production_files",
     "LUCiDDataset",
     "OpticalDataset",
     "PILArNetH5Dataset",

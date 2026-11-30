@@ -40,6 +40,7 @@ corruption and always raises.
 """
 
 import logging
+import re
 import os
 
 import numpy as np
@@ -47,13 +48,20 @@ import numpy as np
 log = logging.getLogger(__name__)
 
 
+_TASK_TOKEN = re.compile(r'j\d{6}-\d{6}')
+
+
 def _shard_key(reader, i):
     """Cross-modality shard identity: ``(run, tag)`` where the tag is the
-    trailing ``_``-separated filename token (``sim_step_0054.h5`` →
-    ``'0054'``) — per-modality filenames differ, the tag doesn't."""
+    dprod task token when the filename has one (``j000000-000004``, wherever
+    it sits: edep-sim names its step file ``edepsim_<task>_step.h5``, pysupera
+    its label ``supera_wire_<task>.h5``), else the trailing ``_``-separated
+    token (``sim_step_0054.h5`` → ``'0054'``) — per-modality filenames
+    differ, the tag doesn't."""
     base = os.path.basename(reader.h5_files[i])
     stem = base[:-3] if base.endswith('.h5') else base
-    tag = stem.rsplit('_', 1)[-1]
+    m = _TASK_TOKEN.findall(stem)
+    tag = m[-1] if m else stem.rsplit('_', 1)[-1]
     run = reader.run_of(i) if hasattr(reader, 'run_of') else ''
     return (run, tag)
 

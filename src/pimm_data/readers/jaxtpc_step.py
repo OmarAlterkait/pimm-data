@@ -7,8 +7,20 @@ applied here — that is the dataset's responsibility (see jaxtpc.py).
 Output dict:
     coord (N,3), energy (N,1), volume_id (N,1),
     and optionally: dx, theta, phi, t0_us, charge, photons
+
+Two layouts:
+
+* JAXTPC's step file (format 2): per ``volume_V`` the deposits on a position
+  grid, with the sim's charge / photons and ``deposit_to_group``;
+* edep-sim's step file (production v1): per entry every Geant4 step, flat:
+  ``positions`` (float32 mm, middle of the step), ``de``, ``dx``, ``theta``,
+  ``phi``, ``t`` (ns), ``p`` (MeV/c), ``track_id`` (the label's
+  ``particle.track_id``). No volume and no group: those, and charge /
+  photons, are the readout simulation's (``step_deposit``), which the
+  dataset joins on (``volume_id`` is absent from this reader's output).
 """
 
+import h5py
 import numpy as np
 
 from .._shard_meta import read_deposit_counts
@@ -50,6 +62,20 @@ class JAXTPCStepReader(ShardReaderBase):
         self.include_physics = include_physics
         self.volume = volume
         self._init_shards()
+        self.layout = self._detect_layout()
+
+    def _detect_layout(self):
+        """``'edepsim'`` (edep-sim's flat step file: steps carry their own
+        ``track_id``; volumes and groups come from ``step_deposit``) or
+        ``'jaxtpc'`` (JAXTPC's per-volume step file)."""
+        for path, idx in zip(self.h5_files, self.indices):
+            if not len(idx):
+                continue
+            with h5py.File(path, 'r') as f:
+                evt = f[self._key_fmt(self.h5_files.index(path)).format(
+                    int(idx[0]))]
+                return 'edepsim' if 'track_id' in evt else 'jaxtpc'
+        return 'jaxtpc'
 
     def _index_for_shard(self, h5_path):
         """Present events, filtered by ``min_deposits`` when set.
@@ -90,8 +116,11 @@ class JAXTPCStepReader(ShardReaderBase):
         No label computation — just raw geometry, physics, and IDs.
         """
         f, event_key = self._locate_event(idx)
-        n_volumes = int(f['config'].attrs.get('n_volumes', 1))
+        n_volumes = (int(f['config'].attrs.get('n_volumes', 1))
+                     if 'config' in f else 1)
         evt = f[event_key]
+        if 'track_id' in evt and 'positions' in evt:
+            return self._read_edepsim(evt)
 
         vol_arrays = []
         n_groups = {}       # volume -> group count, when step carries groups
@@ -181,6 +210,20 @@ class JAXTPCStepReader(ShardReaderBase):
                 raise ValueError(f'{vg.name}: {len(d[k])} {k[:-6]} entries, '
                                  f'{n} deposits')
 
+        return d
+
+    def _read_edepsim(self, evt):
+        """edep-sim's step file: every step, in file order."""
+        d = {'coord': evt['positions'][()].astype(np.float32).reshape(-1, 3),
+             'energy': evt['de'][()].astype(np.float32)[:, None],
+             'track_id': evt['track_id'][()].astype(np.int32)[:, None]}
+        if self.include_physics:
+            for key in ('dx', 'theta', 'phi', 'p'):
+                if key in evt:
+                    d[key] = evt[key][()].astype(np.float32)[:, None]
+            if 't' in evt:             # ns -> us, the unit of format 2's t0_us
+                d['t0_us'] = (evt['t'][()].astype(np.float64) / 1000.0) \
+                    .astype(np.float32)[:, None]
         return d
 
     def _read_volume_flat(self, evt, n, vol_idx):

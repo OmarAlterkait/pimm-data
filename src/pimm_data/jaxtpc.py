@@ -9,6 +9,10 @@ Loads from co-indexed HDF5 files produced by JAXTPC's production pipeline:
 * ``labl/`` — pysupera's labels (``docs/LABELS.md``), read when ``labels=``
   is set
 
+or, production v1 (``docs/PRODUCTION_V1.md``), edep-sim's step file (shared
+by the readouts), the readout's ``step_deposit``, ``sensor`` and ``hits``,
+and pysupera's label file (``files=``, see :func:`production_files`).
+
 Modalities: ``'step'``, ``'sensor'``, ``'hits'``.
 
 Returns a **nested** dict: each loaded modality owns a sub-dict with clean
@@ -48,6 +52,7 @@ from .readers.jaxtpc_step import JAXTPCStepReader
 from .readers.jaxtpc_sensor import JAXTPCSensorReader
 from .readers.jaxtpc_labl import JAXTPCLablReader
 from .readers.jaxtpc_hits import JAXTPCHitsReader
+from .readers.jaxtpc_step_deposit import JAXTPCStepDepositReader
 
 log = logging.getLogger(__name__)
 
@@ -111,7 +116,8 @@ class JAXTPCDataset(ShardEventDataset):
         never collide (single-run ``split=`` names are unchanged). Nested
         patterns work: doraemon's ``'j*/*'`` selects every task dir.
     files : dict[str, str | list[str]], optional
-        Per-modality shard globs (``{'step': '.../step/*.h5', ...}``),
+        Per-modality shard globs (``'step'``, ``'sensor'``, ``'hits'``,
+        ``'labl'``, and for edep-sim's step file ``'step_deposit'``) (``{'step': '.../step/*.h5', ...}``),
         replacing ``data_root``/``split``/``runs`` discovery for every loaded
         modality. Shards pair across modalities by their trailing filename
         token (the doraemon task tag ``j000000-000004``), so each modality may
@@ -145,7 +151,7 @@ class JAXTPCDataset(ShardEventDataset):
         Read ``labl`` and add pysupera's keypoints, in 3D, in the detector
         frame (``pimm_data._keypoints``): ``'all'`` (particle first / last
         visible point and the interaction vertex), ``'particle'``,
-        ``'fragment'`` (once the labels carry them), or kind names. Each
+        ``'fragment'`` (pysupera's label file only), or kind names. Each
         has its time, kind, momentum and object ids (the points'
         ``instance_particle`` / ``instance_interaction``). With ``step``
         loaded they are step's second row-space (``keypoint``,
@@ -163,6 +169,11 @@ class JAXTPCDataset(ShardEventDataset):
         (``'first'``).
     min_deposits : int
         Minimum 3D deposits per event (step reader filter).
+    in_window_only : bool
+        Production v1 (edep-sim step + ``step_deposit``): keep only the steps
+        whose charge reaches some plane of this readout inside its window
+        (``step_deposit``'s ``in_window`` bits). By default every step is
+        kept, and ``step.in_window`` says which reach it.
     allow_partial : bool
         Missing or partial data raises by default: a shard absent from a
         loaded modality, a shard that does not open, an event present in
@@ -177,7 +188,7 @@ class JAXTPCDataset(ShardEventDataset):
 
 
     VALID_MODALITIES = ('step', 'sensor', 'hits')
-    EXTRA_READERS = ('labl',)
+    EXTRA_READERS = ('labl', 'step_deposit')
 
     def __init__(
         self,
@@ -193,6 +204,7 @@ class JAXTPCDataset(ShardEventDataset):
         le_is_stuff=True,
         momentum='start',
         min_deposits=0,
+        in_window_only=False,
         include_physics=True,
         transform=None,
         loop=1,
@@ -243,6 +255,7 @@ class JAXTPCDataset(ShardEventDataset):
         self._le_is_stuff = le_is_stuff
         self._momentum = momentum
         self._min_deposits = min_deposits
+        self._in_window_only = in_window_only
         self._include_physics = include_physics
         self._max_len = max_len
         self._allow_partial = allow_partial
@@ -271,6 +284,7 @@ class JAXTPCDataset(ShardEventDataset):
         files = dict(files or {})
 
         self.step_reader = None
+        self.step_deposit_reader = None
         self.sensor_reader = None
         self.labl_reader = None
         self.hits_reader = None
@@ -281,6 +295,21 @@ class JAXTPCDataset(ShardEventDataset):
                 files=files.get('step'),
                 dataset_name=dataset_name, min_deposits=min_deposits,
                 include_physics=include_physics, volume=volume)
+            if self.step_reader.layout == 'edepsim':
+                # edep-sim's step: volumes, groups, charge are the readout
+                # simulation's, in its step_deposit
+                if files.get('step_deposit') is None and files:
+                    raise ValueError(
+                        "the step files are edep-sim's: files= must name "
+                        "'step_deposit' too (volumes, groups and charge are "
+                        "the readout simulation's)")
+                self.step_deposit_reader = JAXTPCStepDepositReader(
+                    data_root=self._modality_root('step_deposit'), split=split,
+                    files=files.get('step_deposit'),
+                    dataset_name=dataset_name, volume=volume)
+        if in_window_only and self.step_deposit_reader is None:
+            raise ValueError("in_window_only= selects edep-sim steps by "
+                             "step_deposit's in_window; there is none here")
 
         # sensor/hits readout auto-detection. Build the readers unfiltered
         # first so they can detect readout_type, then apply the volume
@@ -382,28 +411,85 @@ class JAXTPCDataset(ShardEventDataset):
 
         if self.step_reader is not None:
             data['step'] = self.step_reader.read_event(real_idx)
+            if self.step_deposit_reader is not None:
+                self._join_step_deposit(
+                    data['step'], self.step_deposit_reader.read_event(real_idx))
 
         self._build_relations(data, labl, hits_raw, hits_gid)
         fix = data.pop('_hit_fix', None)
         if labl is not None:
             for on in ('step', 'hits'):
-                if on in data:
-                    _resolve.point_refs(data, on, fix if on == 'hits' else None)
-                    if self._labels:
-                        _resolve.resolve(data, on, self._labels,
-                                         momentum=self._momentum,
-                                         le_is_stuff=self._le_is_stuff)
-                    _resolve.drop_point_refs(data[on])
+                if on not in data or not self._labels:
+                    continue
+                f = fix if on == 'hits' else None
+                if not f:
+                    # a point's labels are its group's: resolved per group
+                    _resolve.resolve_by_group(data, on, self._labels,
+                                              momentum=self._momentum,
+                                              le_is_stuff=self._le_is_stuff)
+                    continue
+                _resolve.point_refs(data, on, f)
+                _resolve.resolve(data, on, self._labels,
+                                 momentum=self._momentum,
+                                 le_is_stuff=self._le_is_stuff)
+                _resolve.drop_point_refs(data[on])
             if self._keypoints:
                 _keypoints.attach(
-                    data, _keypoints.build(data, self._keypoints,
-                                           le_is_stuff=self._le_is_stuff),
+                    data, _keypoints.build(
+                        data, self._keypoints, le_is_stuff=self._le_is_stuff,
+                        fragment_points=self.labl_reader.layout == 'label'),
                     'step' if 'step' in data else 'keypoint')
         return data
 
     # ------------------------------------------------------------------
     # Per-modality builders
     # ------------------------------------------------------------------
+
+    def _join_step_deposit(self, st, sd):
+        """Production v1: the readout simulation's view of edep-sim's steps.
+
+        Each step gets its ``volume_id`` (-1: in no volume), its group
+        (``group_local``, volume-local, 0-based; -1 outside), ``charge`` /
+        ``photons`` (NaN outside) and ``in_window`` (1 when its charge reaches
+        some plane inside the readout window); ``_n_groups`` per volume. Then
+        ``volume=`` and ``in_window_only=`` select steps, in file order."""
+        n = len(st['coord'])
+        vid = np.full(n, -1, np.int32)
+        grp = np.full(n, -1, np.int32)
+        inw = np.zeros(n, np.int32)
+        q = np.full(n, np.nan, np.float32)
+        ph = np.full(n, np.nan, np.float32)
+        for v, d in sd.items():
+            r = d['rows']
+            if len(r) and r[-1] >= n:
+                raise ValueError(f"step_deposit volume {v}: row {int(r[-1])}, "
+                                 f"the step file has {n} steps")
+            if (vid[r] >= 0).any():
+                raise ValueError(f"step_deposit volume {v}: steps already in "
+                                 "another volume")
+            vid[r] = v
+            grp[r] = d['group']
+            if 'in_window' in d:
+                inw[r] = d['in_window'] != 0
+            if 'charge' in d:
+                q[r] = d['charge']
+            if 'photons' in d:
+                ph[r] = d['photons']
+        keep = None
+        if self._volume is not None:
+            keep = vid == self._volume
+        if self._in_window_only:
+            keep = (inw == 1) if keep is None else keep & (inw == 1)
+        st['volume_id'] = vid[:, None]
+        st['group_local'] = grp
+        st['in_window'] = inw[:, None]
+        if self._include_physics:
+            st['charge'], st['photons'] = q[:, None], ph[:, None]
+        st['_n_groups'] = {v: d['n_groups'] for v, d in sd.items()}
+        if keep is not None:
+            for k, a in list(st.items()):
+                if isinstance(a, np.ndarray) and len(a) == n:
+                    st[k] = a[keep]
 
     def _build_sensor_cloud(self, sensor_raw):
         """Merge per-plane sensor raw into a point cloud + raw passthrough."""
@@ -576,7 +662,8 @@ class JAXTPCDataset(ShardEventDataset):
             n_part = len(supera.get('particle', {}).get('parent', ()))
             for k, vd in supera.items():
                 if k.startswith('v'):
-                    g2t_, gf_ = vd['group_to_track'], vd['group_fragment']
+                    gf_ = vd['group_fragment']
+                    g2t_ = vd.get('group_to_track', gf_)
                     if len(gf_) != len(g2t_):
                         raise ValueError(f"labl {k}: group_fragment has {len(gf_)} "
                                          f"groups, group_to_track {len(g2t_)}")
@@ -584,8 +671,8 @@ class JAXTPCDataset(ShardEventDataset):
                         raise ValueError(f"labl {k}: group_fragment outside the "
                                          f"{n_part} particle rows")
                     per_vol[int(k[1:])] = dict(
-                        n=len(vd['group_to_track']),
-                        track=vd['group_to_track'],
+                        n=len(gf_),
+                        track=vd.get('group_to_track'),
                         gfrag=vd['group_fragment'],
                         planes={c[len('plane_'):]: p for c, p in vd.items()
                                 if c.startswith('plane_')},
@@ -611,6 +698,16 @@ class JAXTPCDataset(ShardEventDataset):
                 elif hd is not None and not np.array_equal(d['d2g'], hd):
                     raise ValueError(f"volume {v}: deposit_to_group in labl "
                                      f"differs from hits")
+        if hits_raw is not None and supera is None:
+            # hits without a group count (format 3) and nothing else to give
+            # one: the volume's groups are at least those its hits name
+            for k, g in hits_raw.items():
+                if k.startswith('hits.') and k.endswith('.group_id') and len(g):
+                    v = int(k.split('.')[1].split('_')[1])
+                    if v not in per_vol and v not in step_ng:
+                        per_vol[v] = dict(n=0)
+                    if v in per_vol:
+                        per_vol[v]['n'] = max(per_vol[v]['n'], int(g.max()) + 1)
         for v, n in step_ng.items():
             d = _volume(v, n, 'step')
             if d is None:
@@ -657,6 +754,9 @@ class JAXTPCDataset(ShardEventDataset):
                      [np.full(per_vol[v]['n'], v, np.int32) for v in vols]),
                  '_roles': {}}
         if supera is not None:
+            group['fragment'] = cat('gfrag', np.int32)
+            group['_roles']['fragment'] = ('ref', 'particle')
+        if supera is not None and 'track' in supera:
             # everything above the group comes from labl only: group -> track
             # (Geant4 id -> visible-track row), and group -> fragment, which is
             # pysupera's own owner of the group (-1: pysupera left it unowned)
@@ -670,9 +770,7 @@ class JAXTPCDataset(ShardEventDataset):
                 pos = np.minimum(np.searchsorted(tid, g2t), len(tid) - 1)
                 row = np.where(tid[pos] == g2t, pos, -1).astype(np.int32)
             group['track'] = row
-            group['fragment'] = cat('gfrag', np.int32)
-            group['_roles'].update(track=('ref', 'track'),
-                                   fragment=('ref', 'particle'))
+            group['_roles']['track'] = ('ref', 'track')
             data['track'] = dict(trk, _roles={})
         data['group'] = group
 
@@ -780,6 +878,12 @@ class JAXTPCDataset(ShardEventDataset):
                 refs = []
                 for plane, gid in zip(h['planes'], hits_gid):
                     v = int(plane.split('_')[1])
+                    if v in base and len(gid) and (
+                            gid.min() < -1 or gid.max() >= per_vol[v]['n']):
+                        raise ValueError(
+                            f"{plane}: hit group id outside volume {v}'s "
+                            f"{per_vol[v]['n']} groups — the files are not "
+                            "the same event/task")
                     refs.append(np.where(gid >= 0, gid + base[v], -1)
                                 if v in base else np.full(len(gid), -1))
                 h['group'] = (np.concatenate(refs).astype(np.int32) if refs
@@ -882,3 +986,23 @@ class JAXTPCDataset(ShardEventDataset):
             off += n
 
         return planes, coord, energy, plane_id, raw_nested
+
+
+def production_files(data_root, readout, tasks='*', bucket='*'):
+    """``files=`` for a dprod production v1 campaign's ``data/`` directory::
+
+        data/edepsim/<bucket>/edepsim_<task>_step.h5
+        data/jaxtpc_<ro>/<bucket>/jaxtpc_<ro>_<task>/{sensor,hits,step_deposit}/*.h5
+        data/supera_<ro>/<bucket>/supera_<ro>_<task>/supera_<ro>_<task>.h5
+
+    ``tasks`` / ``bucket``: glob patterns (``'j000000-00000[0-4]'``,
+    ``'j000000'``). Shards pair by the task token (``j000000-000004``)."""
+    import os
+    j = os.path.join
+    sim = j(data_root, f'jaxtpc_{readout}', bucket, f'jaxtpc_{readout}_{tasks}')
+    sup = j(data_root, f'supera_{readout}', bucket, f'supera_{readout}_{tasks}')
+    out = {'step': j(data_root, 'edepsim', bucket, f'edepsim_{tasks}_step.h5'),
+           'labl': j(sup, f'supera_{readout}_{tasks}.h5')}
+    for m in ('sensor', 'hits', 'step_deposit'):
+        out[m] = j(sim, m, '*.h5')
+    return out

@@ -73,7 +73,7 @@ def test_keypoints_are_the_tables_values(files):
 
 def test_fragment_keypoints_need_the_labels(files):
     ds = _ds(files, keypoints='fragment')
-    with pytest.raises(ValueError, match='fragment_first_pos'):
+    with pytest.raises(ValueError, match='instance rows only'):
         ds.get_data(0)
 
 

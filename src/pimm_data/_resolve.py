@@ -262,6 +262,42 @@ def resolve(data, on, keys, preset='pilarnet', momentum='start',
     return data
 
 
+def resolve_by_group(data, on, keys, preset='pilarnet', momentum='start',
+                     le_is_stuff=True):
+    """:func:`resolve` for a part whose labels are its group's (no per-point
+    corrections): resolved once per group (``data['group']`` rows), then
+    gathered per point through ``on``'s ``group``. The same values as
+    :func:`resolve` on the points, at the cost of one lookup per point per
+    key (a few 1e4 groups vs a few 1e6 hits)."""
+    if on not in data or 'particle' not in data or 'group' not in data[on] \
+            or 'fragment' not in data.get('group', {}):
+        return data
+    tmp = '_group_points'
+    data[tmp] = {'group': np.arange(len(data['group']['fragment']),
+                                    dtype=np.int32),
+                 '_roles': {'group': ('ref', 'group')}}
+    try:
+        resolve(data, tmp, keys, preset=preset, momentum=momentum,
+                le_is_stuff=le_is_stuff)
+        gp = data[tmp]
+    finally:
+        data.pop(tmp, None)
+    sub = data[on]
+    g = np.asarray(sub['group']).ravel()
+    ok = g >= 0
+    for k in keys:
+        if k not in gp:
+            continue
+        v = gp[k]
+        out = np.full((len(g),) + v.shape[1:], PRESETS[preset][k][1], v.dtype)
+        out[ok] = v[g[ok]]
+        sub[k] = out
+        r = (gp.get('_roles') or {}).get(k)
+        if r is not None:
+            sub.setdefault('_roles', {})[k] = r
+    return data
+
+
 def _value(data, on, out, preset, momentum):
     path, fill = PRESETS[preset][out]
     path = tuple(p.format(momentum=momentum) for p in path)

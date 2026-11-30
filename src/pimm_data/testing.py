@@ -1226,3 +1226,209 @@ def to_final_v2(step_path, hits_path, labl_path, step_out, hits_out, labl_out,
                                 c.create_dataset(k, data=c0[k][()][s_])
                     c.create_dataset('group', data=pi[gid[bo]].astype(np.int32))
     return perm
+
+
+# ---------------------------------------------------------------------------
+# JAXTPC production v1 (edep-sim step + step_deposit + format-3 hits +
+# pysupera's label file)
+# ---------------------------------------------------------------------------
+
+#: steps outside every volume, at the start and the end of each entry
+PRODUCTION_OUTSIDE = (2, 1)
+PRODUCTION_THRESHOLD = 10.0
+
+
+def make_production_sample(outdir, readout_type='wire', n_events=3, n_files=2,
+                           seed=0, **kw):
+    """The format-2 sample (:func:`make_jaxtpc_sample`, under
+    ``{outdir}/_format2``) laid out as a dprod production v1 campaign under
+    ``{outdir}/data`` (:func:`to_production`). Returns ``(data_root,
+    format2_root)``; shard ``i`` is task ``j000000-{i:06d}``."""
+    src = make_jaxtpc_sample(os.path.join(outdir, '_format2'), n_events=n_events,
+                             n_files=n_files, readout_type=readout_type,
+                             seed=seed, **kw)
+    data = os.path.join(outdir, 'data')
+    for i in range(n_files):
+        to_production(src, data, i, readout_type, seed=seed + i)
+    return data, src
+
+
+def _prod_task(i):
+    return f'j000000-{i:06d}'
+
+
+def _write_dprod(f, entries_src, n):
+    ev = f.create_group('dprod/events')
+    ev.attrs['order'] = 'sorted'
+    ids = [int(entries_src[i].attrs['event_id']) for i in range(n)]
+    ev.create_dataset('event_id', data=np.array(ids, np.int64))
+    ev.create_dataset('job_id', data=np.zeros(n, np.int64))
+    ev.create_dataset('job_event', data=np.arange(n, dtype=np.int64))
+    out = []
+    for i, eid in enumerate(ids):
+        g = f.create_group(f'entry_{i:06d}')
+        g.attrs.update(event_id=eid, job_id=0, job_event=i)
+        out.append(g)
+    return out
+
+
+def to_production(src, data, i, readout_type='wire', seed=0):
+    """Shard ``i`` of a format-2 sample as production v1 files.
+
+    Per entry and volume, the steps are the format-2 deposits sorted by group
+    (stable), so each group is a run of consecutive rows, as JAXTPC makes
+    them; :data:`PRODUCTION_OUTSIDE` steps in no volume come before and
+    after. A step's ``track_id`` is its group's track. ``step_deposit``
+    carries the rows, charge, photons, ``group_runs`` and random
+    ``in_window`` bits (about a quarter of the steps reach no plane). Hits
+    keep the format-2 cells in order (groups without cells dropped), in
+    format 3's encoding. The label is the ``labl`` in pysupera's names, ids =
+    rows, with no first / last point on rows that are neither a fragment
+    nor an instance. The sensor file is the format-2 one."""
+    from .readers.jaxtpc_hits import JAXTPCHitsReader
+    from .readers.jaxtpc_labl import LABEL_RENAME
+    import shutil
+    rng = np.random.default_rng(seed)
+    ro, task = readout_type, _prod_task(i)
+    j = os.path.join
+    sim = j(data, f'jaxtpc_{ro}', 'j000000', f'jaxtpc_{ro}_{task}')
+    sup = j(data, f'supera_{ro}', 'j000000', f'supera_{ro}_{task}')
+    for d in (j(data, 'edepsim', 'j000000'), sup,
+              *(j(sim, m) for m in ('sensor', 'hits', 'step_deposit'))):
+        os.makedirs(d, exist_ok=True)
+    name = lambda m: j(sim, m, f'sim_{ro}_{m}_jaxtpc_{ro}_{task}.h5')
+    srcf = lambda m: j(src, m, f'sim_{m}_{i:04d}.h5')
+    shutil.copy(srcf('sensor'), name('sensor'))
+    coords = ('py', 'pz', 'time') if ro == 'pixel' else ('wire', 'time')
+    nbits = 1 if ro == 'pixel' else 3
+    n_before, n_after = PRODUCTION_OUTSIDE
+    with h5py.File(srcf('step'), 'r') as S, h5py.File(srcf('hits'), 'r') as H, \
+            h5py.File(srcf('labl'), 'r') as L, \
+            h5py.File(j(data, 'edepsim', 'j000000', f'edepsim_{task}_step.h5'), 'w') as ST, \
+            h5py.File(name('step_deposit'), 'w') as SD, \
+            h5py.File(name('hits'), 'w') as HO, \
+            h5py.File(j(sup, f'supera_{ro}_{task}.h5'), 'w') as LO:
+        keys = sorted(k for k in S if k.startswith('entry_'))
+        src_entries = [S[k] for k in keys]
+        st_e = _write_dprod(ST, src_entries, len(keys))
+        sd_e = _write_dprod(SD, src_entries, len(keys))
+        h_e = _write_dprod(HO, src_entries, len(keys))
+        l_e = _write_dprod(LO, src_entries, len(keys))
+        for c, kind in ((SD, 'step_deposit'), (HO, 'hits')):
+            cfg = c.create_group('config')
+            cfg.attrs.update(format_version=3, readout_type=ro, role=kind,
+                             group_size=5, gap_threshold_mm=3.0,
+                             hits_threshold=PRODUCTION_THRESHOLD)
+        LO.attrs.update(layout='label', readout_type=ro)
+        for e, k in enumerate(keys):
+            se, he, le = S[k], H[k], L[k]
+            vks = sorted(x for x in se if x.startswith('volume_'))
+            cols = {c: [] for c in ('positions', 'de', 'dx', 'theta', 'phi',
+                                    't', 'p', 'track_id')}
+
+            def add(n, v=None, order=None):
+                if v is None:
+                    cols['positions'].append(rng.uniform(5000, 6000, (n, 3)))
+                    for c in ('de', 'dx', 'theta', 'phi', 't', 'p'):
+                        cols[c].append(rng.uniform(0.1, 1.0, n))
+                    cols['track_id'].append(np.full(n, 999))
+                    return
+                vg = se[v]
+                pos = vg['positions'][()][order].astype(np.float64) \
+                    * vg.attrs['pos_step_mm'] + np.array(
+                        [vg.attrs[f'pos_origin_{a}'] for a in 'xyz'])
+                cols['positions'].append(pos)
+                for c in ('de', 'dx', 'theta', 'phi'):
+                    cols[c].append(vg[c][()][order].astype(np.float64))
+                cols['t'].append(vg['t0_us'][()][order].astype(np.float64) * 1000)
+                cols['p'].append(rng.uniform(1, 500, len(order)))
+                d2g = he[v]['deposit_to_group'][()]
+                cols['track_id'].append(he[v]['group_to_track'][()][d2g[order]])
+
+            add(n_before)
+            row = n_before
+            for v in vks:
+                d2g = he[v]['deposit_to_group'][()]
+                order = np.argsort(d2g, kind='stable')
+                add(len(order), v, order)
+                rows = np.arange(row, row + len(order))
+                row += len(order)
+                g = sd_e[e].create_group(v)
+                g.attrs['n_steps'] = len(order)
+                g.create_dataset('step_index', data=np.diff(rows, prepend=0)
+                                 .astype(np.uint32))
+                for c in ('charge', 'photons'):
+                    g.create_dataset(c, data=se[v][c][()][order].astype(np.float32))
+                g.create_dataset('group_runs', data=np.bincount(
+                    d2g, minlength=len(he[v]['group_to_track'])).astype(np.uint16))
+                bits = rng.integers(1, 2 ** nbits, len(order))
+                bits[rng.random(len(order)) < 0.25] = 0
+                g.create_dataset('in_window', data=bits.astype(np.uint8))
+            add(n_after)
+            sd_e[e].attrs['n_volumes'] = len(vks)
+            for c, a in cols.items():
+                a = np.concatenate(a)
+                dt = {'positions': np.float32, 'track_id': np.int32,
+                      'dx': np.float16, 'theta': np.float16,
+                      'phi': np.float16}.get(c, np.float32)
+                st_e[e].create_dataset(c, data=a.astype(dt))
+            # hits, format 3
+            h_e[e].attrs['threshold'] = PRODUCTION_THRESHOLD
+            scale = PRODUCTION_THRESHOLD / 16
+            for v in vks:
+                hv = h_e[e].create_group(v)
+                for pk, pg in he[v].items():
+                    if not isinstance(pg, h5py.Group):
+                        continue
+                    dec = (JAXTPCHitsReader._decode_plane_pixel(pg) if ro == 'pixel'
+                           else JAXTPCHitsReader._decode_plane_wire(pg))
+                    *xyz, gid, q = dec
+                    ids, sizes = np.unique(gid, return_counts=True)
+                    # unique sorts: the format-2 CSR is in group order already
+                    assert (np.repeat(ids, sizes) == gid).all()
+                    starts = np.concatenate([[0], np.cumsum(sizes)[:-1]])
+                    peak = np.array([s + np.argmax(np.abs(q[s:s + n]))
+                                     for s, n in zip(starts, sizes)], np.int64)
+                    og = hv.create_group(pk)
+                    og.create_dataset('group_ids', data=(ids + 1).astype(np.int32))
+                    og.create_dataset('group_sizes', data=sizes.astype(np.uint16))
+                    for c, a in zip(coords, xyz):
+                        cen = a[peak] if len(peak) else np.zeros(0, a.dtype)
+                        og.create_dataset(f'group_center_{c}', data=cen.astype(np.int16))
+                        og.create_dataset(f'offset_{c}', data=(
+                            a - np.repeat(cen, sizes)).astype(np.int8))
+                    ch = og.create_dataset('charge', data=np.round(
+                        q / scale).astype(np.int32))
+                    ch.attrs.update(scale_factor=scale, units=(
+                        'electron/us' if ro == 'pixel' else 'electron'))
+            # label
+            inv = {b: a for a, b in LABEL_RENAME.items()}
+            inv.update(geant4_trackid='track_id',
+                       geant4_parent_trackid='parent_track_id')
+            p = {c: d[()] for c, d in le['particle'].items()}
+            n = len(p['parent'])
+            rows = np.arange(n)
+            noone = (p['fragment'] != rows) & (p['instance'] != rows)
+            pg = l_e[e].create_group('particles')
+            pg.create_dataset('id', data=rows.astype(np.int32))
+            for c, a in p.items():
+                if c.endswith(('_pos', '_mom')) and c.split('_')[0] in ('first', 'last'):
+                    a = a.astype(np.float32)
+                    a[noone] = np.nan
+                pg.create_dataset(inv.get(c, c), data=a)
+            ig = l_e[e].create_group('interactions')
+            it = {c: d[()] for c, d in le['interaction'].items()}
+            for c, a in it.items():
+                ig.create_dataset(c, data=a)
+            ni = len(it['x'])
+            ig.create_dataset('interaction_id', data=np.arange(ni, dtype=np.int32))
+            ig.create_dataset('reaction', data=np.array(['CC'] * ni, dtype=object),
+                              dtype=h5py.string_dtype())
+            le_row = p['fragment_sem_type'] == 5
+            for v in vks:
+                gf = le[v]['group_fragment'][()]
+                vg = l_e[e].create_group(v)
+                vg.create_dataset('fragment_id', data=gf.astype(np.int32))
+                vg.create_dataset('is_le', data=np.where(
+                    gf >= 0, le_row[np.maximum(gf, 0)], False))
+    return data
