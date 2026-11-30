@@ -12,4 +12,8 @@ cd $HERE
 for ex in step_labl hits_labl step_hits_labl keypoints no_labl; do
   echo \"===== \$ex ($RO)\"
   python \$ex.py $RO
-done"
+done
+if [ $RO = pixel ]; then for m in real hits; do
+  echo \"===== sensor_labl \$m\"
+  python sensor_labl.py \$m
+done; fi"

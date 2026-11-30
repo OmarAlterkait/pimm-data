@@ -1,16 +1,14 @@
 """Shared lifecycle for the sharded HDF5 readers (consolidation).
 
-All eight readers (jaxtpc / lucid × step / hits / sensor / labl) index their
-shard files identically: glob by modality, build a per-shard present-event
-index (gap-tolerant via :func:`read_shard_meta` — F6), map a global ``idx``
-through the cumulative lengths, and lazily open handles (skipping empty /
-dangling shards — F17). This base owns that contract so a future index/open
-change is one edit, not eight (the structural condition that made F6 and F17
-eight-way fixes).
+Every shard reader (JAXTPC, LUCiD, optical) indexes its files the same way:
+glob, build a per-shard present-event index (gap-tolerant via
+:func:`read_shard_meta`), map a global ``idx`` through the cumulative
+lengths, and lazily open handles (skipping empty / dangling shards). This
+base owns that contract.
 
 Subclasses set :attr:`_MODALITY` and implement ``read_event``; they override
-only the genuine seams: :meth:`_index_for_shard` (the step readers filter by
-deposit / segment count) and, for the sensor reader, an extra
+only the genuine seams: :meth:`_index_for_shard` (LUCiD's step reader
+filters by segment count) and, for LUCiD's sensor reader, an extra
 :meth:`h5py_worker_init` step to capture PMT geometry.
 """
 
@@ -25,14 +23,14 @@ from .._shard_meta import read_shard_meta, open_event_files
 log = logging.getLogger(__name__)
 
 # Default event group name (``:03d`` is a minimum width, not a cap). A shard's
-# actual format comes from its metadata: JAXTPC format 2 uses ``entry_NNNNNN``.
+# actual format comes from its metadata: dprod files use ``entry_NNNNNN``.
 EVENT_KEY_FMT = "event_{:03d}"
 
 
 class ShardReaderBase:
     """Index/locate/open/close lifecycle shared by every shard reader."""
 
-    _MODALITY = None  # 'step' | 'sensor' | 'hits' | 'labl'
+    _MODALITY = None  # 'step' | 'sensor' | 'hits' | 'labl' | 'label' | ...
 
     # -- construction -------------------------------------------------------
 
@@ -41,7 +39,7 @@ class ShardReaderBase:
 
         Call from ``__init__`` once the subclass has set ``data_root`` /
         ``split`` / ``dataset_name`` (and any of its own attrs the index build
-        depends on, e.g. ``min_deposits``).
+        depends on, e.g. ``min_segments``).
         """
         self.h5_files = self._find_files()
         assert len(self.h5_files) > 0, (
@@ -56,37 +54,14 @@ class ShardReaderBase:
         """Glob shards: ``{root}/{split}/{name}_{modality}_*.h5`` then the
         flat ``{root}/{name}_{modality}_*.h5`` fallback.
 
-        ``self.files`` (a glob or list of globs/paths), when set, replaces the
-        search entirely — the doraemon layout keeps each modality in a folder
-        inside a per-task folder under per-1000-job buckets, which no single
-        root expresses. Within a run (or split) dir, a ``{modality}/``
-        subfolder is also searched: ``{root}/{run}/{modality}/{name}_*``.
-
-        ``split`` may also be a list/tuple of run names (B2 ``runs=``): each
-        run dir is globbed in the given order and every shard remembers its
-        run (``self._file_runs``) so :meth:`run_of` can qualify event names.
-        A run with no shards for this modality raises — a silently absent
-        run would positionally desync the cross-modality joint index."""
+        ``self.files`` (a path, glob, or list of them), when set, replaces
+        the search entirely. Within the split dir, a ``{modality}/``
+        subfolder is also searched."""
         explicit = getattr(self, 'files', None)
         if explicit is not None:
             pats = [explicit] if isinstance(explicit, str) else list(explicit)
             return sorted({p for pat in pats for p in glob.glob(pat)})
         fname = f"{self.dataset_name}_{self._MODALITY}_*.h5"
-        if isinstance(self.split, (list, tuple)):
-            files, file_runs = [], []
-            for run in self.split:
-                run_files = sorted(glob.glob(os.path.join(
-                    self.data_root, run, fname))) or sorted(glob.glob(
-                    os.path.join(self.data_root, run, self._MODALITY, fname)))
-                if not run_files:
-                    raise FileNotFoundError(
-                        f"runs=: no {self._MODALITY} shards for run {run!r} "
-                        f"under {self.data_root} (dataset_name="
-                        f"{self.dataset_name!r})")
-                files.extend(run_files)
-                file_runs.extend([run] * len(run_files))
-            self._file_runs = file_runs
-            return files
         for pattern in (
             os.path.join(self.data_root, self.split, fname),
             os.path.join(self.data_root, self.split, self._MODALITY, fname),
@@ -97,18 +72,12 @@ class ShardReaderBase:
                 return files
         return []
 
-    def run_of(self, file_idx):
-        """Run name a shard came from (``''`` for single-split legacy —
-        event names stay byte-identical to the pre-``runs=`` era there)."""
-        runs = getattr(self, '_file_runs', None)
-        return runs[file_idx] if runs is not None else ''
-
     # -- index --------------------------------------------------------------
 
     def _index_for_shard(self, h5_path):
         """Present event numbers for one shard (gap-tolerant — F6).
 
-        Override to filter (step min_deposits / min_segments)."""
+        Override to filter (LUCiD step ``min_segments``)."""
         return read_shard_meta(h5_path)["present_events"]
 
     def _build_index(self):
@@ -215,10 +184,6 @@ class ShardReaderBase:
 
     def close(self):
         if self._initted:
-            for f in self._h5data:
-                try:
-                    f.close()
-                except Exception:
-                    pass
+            self._h5data.close()
             self._h5data = []
             self._initted = False

@@ -7,7 +7,7 @@ declared in each part's ``_roles``. A label is a walk along those links:
     step.group -> group.fragment -> particle.fragment_instance -> particle.pdg
 
 Labels follow pysupera's own convention (its ``torchdata``): a point's fragment
-is pysupera's owner of its group (per hit, pysupera's ``hit_labels``), its
+is pysupera's fragment of its group, its
 instance that fragment's instance, and its class the instance's semantic type,
 or ``le`` for a point of a low-energy-scatter fragment (motif and PID alike).
 
@@ -184,8 +184,8 @@ POINT_LABELS = ('segment_motif', 'segment_pid', 'instance_fragment',
 #: instance. pysupera is the reference, so this is the pairing to use; motif is
 #: constant on every instance (0 mixed on 1M, 50 events per readout). Its stuff
 #: mask is the particle level's: a point's PID is le exactly when its motif is
-#: (no non-LE fragment sits in an LE instance), checked on real data by
-#: ``tests/test_pysupera_golden.py``.
+#: (no non-LE fragment sits in an LE instance; checked against pysupera's own
+#: output on the 1M campaign).
 LEVELS = {
     'pysupera': ('instance_particle', 'segment_motif', MOTIF_NAMES.index('le')),
     'fragment': ('instance_fragment', 'segment_motif', MOTIF_NAMES.index('le')),
@@ -234,9 +234,7 @@ def resolve(data, on, keys, preset='pilarnet', momentum='start',
         return data
     add_vocabulary(data)
     sub = data[on]
-    own = '_fragment' not in sub
-    if own:
-        point_refs(data, on)
+    point_refs(data, on)
     if '_fragment' not in sub:
         return data
     for out in keys:
@@ -257,15 +255,14 @@ def resolve(data, on, keys, preset='pilarnet', momentum='start',
             # an id space: compacted together with every other column of
             # the same objects (hits, step, keypoints)
             sub.setdefault('_roles', {})[out] = ('label', out, None)
-    if own:
-        drop_point_refs(sub)
+    drop_point_refs(sub)
     return data
 
 
 def resolve_by_group(data, on, keys, preset='pilarnet', momentum='start',
                      le_is_stuff=True):
-    """:func:`resolve` for a part whose labels are its group's (no per-point
-    corrections): resolved once per group (``data['group']`` rows), then
+    """:func:`resolve` for a part whose labels are its group's: resolved
+    once per group (``data['group']`` rows), then
     gathered per point through ``on``'s ``group``. The same values as
     :func:`resolve` on the points, at the cost of one lookup per point per
     key (a few 1e4 groups vs a few 1e6 hits)."""
@@ -311,12 +308,10 @@ def _value(data, on, out, preset, momentum):
     return v
 
 
-def point_refs(data, on, hit_fix=None):
+def point_refs(data, on):
     """Each point's fragment and instance (``_fragment``, ``_instance``,
-    refs into ``particle``): its group's pysupera owner and that fragment's
-    instance. ``hit_fix`` (hits only): ``[(start, n, plane corrections)]``
-    from labl, which make them pysupera's per-hit labels: no label off the
-    sensor, and each listed hit's own fragment and instance."""
+    refs into ``particle``): its group's pysupera fragment and that
+    fragment's instance."""
     if on not in data or 'particle' not in data or 'group' not in data[on] \
             or 'fragment' not in data.get('group', {}):
         return
@@ -324,15 +319,6 @@ def point_refs(data, on, hit_fix=None):
     frag = follow(data, on, ('group', 'fragment')).astype(np.int32)
     inst = _take(data['particle']['fragment_instance'], frag, -1) \
         .astype(np.int32)
-    for start, n, c in hit_fix or ():
-        if 'on_sensor' in c:
-            off = start + np.flatnonzero(~c['on_sensor'])
-            frag[off] = -1
-            inst[off] = -1
-        if 'override_index' in c:
-            i = start + np.asarray(c['override_index'], np.int64)
-            frag[i] = c['override_fragment']
-            inst[i] = c['override_instance']
     sub['_fragment'], sub['_instance'] = frag, inst
     sub.setdefault('_roles', {}).update(_fragment=('ref', 'particle'),
                                         _instance=('ref', 'particle'))

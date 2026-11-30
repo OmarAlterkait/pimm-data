@@ -69,8 +69,9 @@ def main():
     p.add_argument('--data-root', default=None,
                    help='Dataset root (default: per-dataset standard root)')
     p.add_argument('--split', default=None,
-                   help='Split subdir under each modality dir '
-                        '(default: "" for lucid, the doraemon run for jaxtpc)')
+                   help='lucid: split subdir under each modality dir '
+                        '(default ""). jaxtpc: task pattern (default one '
+                        'task, j000000-000004).')
     p.add_argument('--n-events', type=int, default=500,
                    help='number of timed events per stage')
     p.add_argument('--warmup', type=int, default=50,

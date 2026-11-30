@@ -6,14 +6,14 @@ dataset that passes one ``idx`` to every reader (with ``_n_events =
 min(len(r))``) is only correct if every reader holds the SAME ordered list of
 physics events. It does not, whenever the present-event sets diverge:
 
-* an step event filter (``min_deposits`` / ``min_segments``) masks the step
-  reader's index but not the others;
+* an event filter (LUCiD ``min_segments``) masks the step reader's index
+  but not the others;
 * a production gap (a skipped ``event_NNN``) is present in some modalities but
   not others.
 
 Either way a global ``idx`` then resolves to *different physics events* in
 different modalities — silently — corrupting every cross-modality join
-(``group_to_track`` / ``deposit_to_group`` / the ``labl`` tables).
+(groups, labels).
 
 :func:`build_joint_index` fixes this for any multimodal dataset: it intersects
 the present event numbers across every loaded modality (per shard) and
@@ -21,7 +21,7 @@ overwrites each reader's ``indices`` / ``cumulative_lengths`` with the shared
 joint index, so all readers resolve a global ``idx`` to the same
 ``(file, event_num)``.
 
-Shards align by **identity**, ``(run, shard tag)`` — the tag is the trailing
+Shards align by **identity**, the shard tag — the dprod task token or the trailing
 ``_NNNN`` filename token, the one identifier invariant across modalities
 (B1 scoping note). Positional (sorted-glob order) alignment mispairs
 *different physics events* silently whenever a middle shard is missing in
@@ -33,7 +33,7 @@ Missing or partial data is an error by default: a shard missing from a
 modality, a shard that does not open, an event present in some modalities
 and not others, or shard tags that do not identify shards. ``allow_partial``
 (reading a corpus mid-build) turns these into a warning and aligns on what
-every modality has. An event filter (``min_deposits`` / ``min_segments``)
+every modality has. An event filter (``min_segments``)
 is not a gap: presence is compared before filtering, filters intersect
 after. Two modalities naming different ``event_id`` for the same event is
 corruption and always raises.
@@ -52,18 +52,16 @@ _TASK_TOKEN = re.compile(r'j\d{6}-\d{6}')
 
 
 def _shard_key(reader, i):
-    """Cross-modality shard identity: ``(run, tag)`` where the tag is the
-    dprod task token when the filename has one (``j000000-000004``, wherever
-    it sits: edep-sim names its step file ``edepsim_<task>_step.h5``, pysupera
-    its label ``supera_wire_<task>.h5``), else the trailing ``_``-separated
-    token (``sim_step_0054.h5`` → ``'0054'``) — per-modality filenames
-    differ, the tag doesn't."""
+    """Cross-modality shard identity: the dprod task token when the filename
+    has one (``sim_wire_hits_jaxtpc_wire_j000000-000004.h5``,
+    ``supera_wire_j000000-000004.h5``), else the trailing ``_``-separated
+    token (``wc_step_0054.h5`` -> ``'0054'``): per-modality filenames differ,
+    the tag doesn't."""
     base = os.path.basename(reader.h5_files[i])
     stem = base[:-3] if base.endswith('.h5') else base
     m = _TASK_TOKEN.findall(stem)
     tag = m[-1] if m else stem.rsplit('_', 1)[-1]
-    run = reader.run_of(i) if hasattr(reader, 'run_of') else ''
-    return (run, tag)
+    return tag
 
 
 def _complain(msg, allow_partial):
@@ -91,7 +89,7 @@ def build_joint_index(named_readers, *, allow_partial=False,
         Identifier for log/error messages (e.g. the dataset ``data_root``).
     filter_label : str
         Human description of any active event filter (e.g.
-        ``"min_deposits=5"``) for log messages.
+        ``"min_segments=5"``) for log messages.
 
     Returns
     -------
@@ -101,7 +99,7 @@ def build_joint_index(named_readers, *, allow_partial=False,
     Side effects
     ------------
     Overwrites ``reader.indices`` / ``reader.cumulative_lengths`` and
-    re-selects ``reader.h5_files`` (and ``_file_runs``) to the identity-
+    re-selects ``reader.h5_files`` to the identity-
     aligned common shard sequence on every reader.
     """
     readers = [r for _, r in named_readers]
@@ -114,7 +112,7 @@ def build_joint_index(named_readers, *, allow_partial=False,
         _complain(f"{source_label}: shards that do not open: "
                   f"{ {n: b for n, b in bad.items() if b} }.", allow_partial)
 
-    # Shards align by identity (run, tag), not glob position — a missing
+    # Shards align by identity (tag), not glob position — a missing
     # middle shard in one modality must drop that shard everywhere, never
     # shift the pairing of every later shard.
     keys_per = {n: [_shard_key(r, i) for i in range(len(r.h5_files))]
@@ -133,7 +131,7 @@ def build_joint_index(named_readers, *, allow_partial=False,
                for n, ks in keys_per.items()}
     if any(dropped.values()):
         _complain(f"{source_label}: shard mismatch across modalities — "
-                  f"{len(order)} common shard(s) by (run, tag); per-modality "
+                  f"{len(order)} common shard(s) by tag; per-modality "
                   f"unmatched shards: "
                   f"{ {n: d for n, d in dropped.items() if d} }.",
                   allow_partial)
@@ -148,9 +146,6 @@ def build_joint_index(named_readers, *, allow_partial=False,
             r.indices = [r.indices[i] for i in s]
             if getattr(r, 'present', None) is not None:
                 r.present = [r.present[i] for i in s]
-            runs = getattr(r, '_file_runs', None)
-            if runs is not None:
-                r._file_runs = [runs[i] for i in s]
     n_files = len(order)
 
     # Presence, before any filter, must agree shard by shard.
@@ -198,7 +193,7 @@ def build_joint_index(named_readers, *, allow_partial=False,
 
 
 def _check_event_ids(named_readers, joint, source_label):
-    """Every modality that records an ``event_id`` (format 2: ``/dprod`` or
+    """Every modality that records an ``event_id`` (dprod: ``/dprod`` or
     entry attrs) must name the same one for each joint event."""
     from ._shard_meta import read_shard_meta
     for s, events in enumerate(joint):

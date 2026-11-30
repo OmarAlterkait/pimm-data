@@ -184,7 +184,8 @@ class MultiModalEventDataset(Dataset):
         for spec in self._specs:
             cfg = dict(self._source_dataset_cfg)
             cfg['data_root'] = spec['root']
-            cfg['split'] = spec['split']
+            if spec['split']:
+                cfg['split'] = spec['split']
             cfg['transform'] = None        # the wrapper owns the transform
             cfg['loop'] = 1
             out.append({'dataset': build_dataset(cfg), **spec})
@@ -201,6 +202,9 @@ class MultiModalEventDataset(Dataset):
     def _event_key(self, sub, file_idx, event_num):
         """``(file_index, source_event_idx)`` — the within-config identity key.
 
+        A shard with a campaign-unique ``event_id`` (dprod) is keyed
+        ``(-1, event_id)``: independent of the file it landed in. Otherwise
+
         ``file_index`` is the intrinsic shard id from the file's config attr
         (falls back to the source-relative file position). ``source_event_idx``
         resolves from the config vector (WAND), else
@@ -213,6 +217,10 @@ class MultiModalEventDataset(Dataset):
             meta = read_shard_meta(reader.h5_files[file_idx])
         except Exception:
             meta = {}
+        ids = meta.get('event_ids')
+        if ids is not None and 0 <= event_num < len(ids) and ids[event_num] >= 0:
+            # campaign-unique (dprod /dprod/events): the event itself
+            return -1, int(ids[event_num])
         file_index = meta.get('file_index')
         if file_index is None:
             file_index = file_idx

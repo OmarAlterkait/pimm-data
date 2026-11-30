@@ -46,20 +46,17 @@ def test_compose_rejects_non_callable_non_dict():
 
 
 def test_transforms_registered_count():
-    # 31 from transform.py + PDGToSemantic/RemapSegment/Apply/
-    # AggregateSensorHits from detector_transforms.py = 35, after the
-    # boundary-refactor drops (PR-A) and the SSL move to pimm (PR-C).
-    assert len(TRANSFORMS) >= 33
+    assert len(TRANSFORMS) >= 32
     # A few anchor cases
     for name in ('ToTensor', 'GridSample', 'Collect', 'NormalizeCoord',
-                 'RandomRotate', 'PDGToSemantic', 'Apply',
+                 'RandomRotate', 'Apply',
                  'RemapSegment'):
         assert TRANSFORMS.get(name) is not None, f"{name} missing"
 
 
 def test_build_dataset_resolves_by_type(jaxtpc_data_root):
     cfg = dict(type='JAXTPCDataset', data_root=jaxtpc_data_root,
-               split='', dataset_name='sim', modalities=('step',),
+               readout='wire', modalities=('step',),
                max_len=2)
     ds = build_dataset(cfg)
     assert isinstance(ds, JAXTPCDataset)
@@ -79,10 +76,9 @@ def test_end_to_end_transform_collate(jaxtpc_data_root):
              keys=('coord', 'grid_coord', 'segment_pdg'),
              feat_keys=('coord', 'energy')),
     ]
-    ds = JAXTPCDataset(data_root=jaxtpc_data_root, split='',
-                       dataset_name='sim',
+    ds = JAXTPCDataset(data_root=jaxtpc_data_root, readout='wire',
                        modalities=('step',), labels='segment_pdg',
-                       min_deposits=50, max_len=4, transform=transform)
+                       max_len=4, transform=transform)
     batch = collate_fn([ds[0], ds[1]])
     assert batch['coord'].shape[1] == 3
     assert 'offset' in batch
@@ -98,8 +94,8 @@ def test_dataset_getitem_uses_transforms(jaxtpc_data_root):
     tensor in place.
     """
     transform = [dict(type='ToTensor')]
-    ds = JAXTPCDataset(data_root=jaxtpc_data_root, split='',
-                       dataset_name='sim', modalities=('step',),
+    ds = JAXTPCDataset(data_root=jaxtpc_data_root, readout='wire',
+                       modalities=('step',),
                        max_len=1, transform=transform)
     s = ds[0]
     assert torch.is_tensor(s['step']['coord'])

@@ -1,24 +1,27 @@
 """MultiModalEventDataset: source mixture + deterministic hash holdout.
 
-Wraps JAXTPCDataset per source. The headline property: the holdout is keyed on
-(config_id, source_event_idx), so it is reproducible and invariant to how
-events are sharded — the fix for the positional-permutation flaw (SR5/D26).
+Wraps JAXTPCDataset per source (each source a doraemon campaign's data root).
+The headline property: the holdout is keyed on the event's identity, so it is
+reproducible and invariant to how events are sharded — the fix for the
+positional-permutation flaw (SR5/D26).
 """
-import os
-
-import numpy as np
-import h5py
 import pytest
 
-from pimm_data.testing import make_jaxtpc_sample, make_lucid_sample
+from pimm_data.testing import make_production_sample, make_lucid_sample
 from pimm_data.multimodal import MultiModalEventDataset
 
-_SRC = dict(type='JAXTPCDataset', modalities=('step',), dataset_name='sim')
+_SRC = dict(type='JAXTPCDataset', readout='wire', modalities=('step',))
+
+
+def _campaign(path, n_events, n_tasks=1, **kw):
+    """A synthetic campaign data root: n_tasks tasks of n_events events."""
+    return make_production_sample(str(path), 'wire', n_events=n_events,
+                                  n_tasks=n_tasks, **kw)
 
 
 def _two_sources(tmp_path, n_events=12):
-    a = make_jaxtpc_sample(str(tmp_path / 'cfgA'), n_events=n_events)
-    b = make_jaxtpc_sample(str(tmp_path / 'cfgB'), n_events=n_events)
+    a = _campaign(tmp_path / 'cfgA', n_events)
+    b = _campaign(tmp_path / 'cfgB', n_events, seed=1)
     return [dict(root=a, label=0, config_id=0),
             dict(root=b, label=1, config_id=1)]
 
@@ -32,7 +35,7 @@ def _identity_set(ds):
 # ---------------------------------------------------------------------------
 
 def test_single_source_no_holdout(tmp_path):
-    root = make_jaxtpc_sample(str(tmp_path), n_events=8)
+    root = _campaign(tmp_path, 8)
     ds = MultiModalEventDataset(_SRC, [dict(root=root, label=3, config_id=7)])
     assert len(ds) == 8
     sample = ds.get_data(0)
@@ -53,8 +56,8 @@ def test_mixture_spans_sources_with_distinct_labels(tmp_path):
 
 
 def test_balanced_mixture_replicates_smaller_source(tmp_path):
-    a = make_jaxtpc_sample(str(tmp_path / 'a'), n_events=10)
-    b = make_jaxtpc_sample(str(tmp_path / 'b'), n_events=2)
+    a = _campaign(tmp_path / 'a', 10)
+    b = _campaign(tmp_path / 'b', 2)
     ds = MultiModalEventDataset(
         _SRC, [dict(root=a, label=0, config_id=0),
                dict(root=b, label=1, config_id=1)],
@@ -99,16 +102,14 @@ def test_holdout_deterministic(tmp_path):
 def test_holdout_invariant_to_shard_add_remove(tmp_path):
     """Removing a shard does NOT change the split of the surviving events.
 
-    Identity = (config_id, file_index, source_event_idx); file_index and
-    source_event_idx are intrinsic (stamped in config), so events in the kept
-    shards hash identically whether or not other shards are present. (A
-    positional permutation, or a (config_id, sei) key on shard-local sei,
-    would NOT have this property — the real-data failure mode this fixes.)
+    Events in the kept tasks hash identically whether or not other tasks are
+    present. (A positional permutation would NOT have this property — the
+    real-data failure mode this fixes.)
     """
-    # 3-shard fixture vs the same first-2 shards (same seed → byte-identical
-    # files 0,1; the global source_event_idx + file_index are stamped intrinsic).
-    a = make_jaxtpc_sample(str(tmp_path / 'a'), n_events=6, n_files=3)
-    b = make_jaxtpc_sample(str(tmp_path / 'b'), n_events=6, n_files=2)
+    # 3-task campaign vs the same first 2 tasks (same seed → identical tasks
+    # 0, 1)
+    a = _campaign(tmp_path / 'a', 6, n_tasks=3)
+    b = _campaign(tmp_path / 'b', 6, n_tasks=2)
     ho = dict(seed=1, fractions=(0.6, 0.2, 0.2))
     da = MultiModalEventDataset(
         _SRC, [dict(root=a, label=0, config_id=0)], split='train', holdout=ho)
@@ -116,20 +117,23 @@ def test_holdout_invariant_to_shard_add_remove(tmp_path):
         _SRC, [dict(root=b, label=0, config_id=0)], split='train', holdout=ho)
     a_train = _identity_set(da)
     b_train = _identity_set(db)
-    # b is a's first two shards → b's train set == a's train events in files 0,1.
-    assert b_train == {idn for idn in a_train if idn[1] in (0, 1)}
+    # b is a's first two tasks → b's train set == a's train events in them.
+    # Identity is (config_id, -1, event_id): the event itself.
+    from pimm_data.testing import EVENT_ID_BASE
+    assert all(idn[1] == -1 for idn in a_train)
+    assert b_train == {idn for idn in a_train if idn[2] < EVENT_ID_BASE + 2 * 6}
     assert len(b_train) > 0
 
 
 def test_event_identity_unique_no_collisions(tmp_path):
-    """Identity is UNIQUE across a multi-shard source (the F1 bug: shard-local
-    source_event_idx collided across shards)."""
-    root = make_jaxtpc_sample(str(tmp_path), n_events=8, n_files=3)
+    """Identity is UNIQUE across a multi-task source (the F1 bug: task-local
+    event numbers collided across tasks)."""
+    root = _campaign(tmp_path, 8, n_tasks=3)
     ds = MultiModalEventDataset(_SRC, [dict(root=root, label=0, config_id=0)],
                                 split='all')
     ids = [ds.event_identity(i) for i in range(len(ds))]
     assert len(ids) == 24
-    assert len(set(ids)) == len(ids)        # no collisions across 3 shards
+    assert len(set(ids)) == len(ids)        # no collisions across 3 tasks
 
 
 def test_n_per_config_holdout(tmp_path):
@@ -141,23 +145,6 @@ def test_n_per_config_holdout(tmp_path):
     assert len(ho_ds) == 8
     assert len(tr) == 32
     assert _identity_set(tr) & _identity_set(ho_ds) == set()
-
-
-def test_min_deposits_filter_through_composition(tmp_path):
-    """Event filtering works via the source_dataset's own min_deposits
-    (joint-aligned by Phase A) — the base wraps the filtered sub-dataset."""
-    root = make_jaxtpc_sample(str(tmp_path), n_events=4, n_volumes=2)
-    # zero entry_000001's deposits → min_deposits drops it from the sub-dataset.
-    with h5py.File(os.path.join(root, 'step', 'sim_step_0000.h5'), 'r+') as f:
-        for vk in [k for k in f['entry_000001'] if k.startswith('volume_')]:
-            f['entry_000001'][vk].attrs['n_actual'] = 0
-    src = dict(type='JAXTPCDataset', modalities=('step',),
-               dataset_name='sim', min_deposits=1)
-    ds = MultiModalEventDataset(src, [dict(root=root, label=0, config_id=0)])
-    assert len(ds) == 3                       # entry_000001 filtered out
-    # the dropped event is absent from identity too (sei is element 2)
-    seis = {idn[2] for idn in _identity_set(ds)}
-    assert 1 not in seis
 
 
 def test_min_points_filters_low_pmt_events(tmp_path):
@@ -202,7 +189,7 @@ def test_min_points_dataloader_fork_safe(tmp_path):
 
 
 def test_event_identity_shape(tmp_path):
-    root = make_jaxtpc_sample(str(tmp_path), n_events=6)
+    root = _campaign(tmp_path, 6)
     ds = MultiModalEventDataset(_SRC, [dict(root=root, label=0, config_id=5)])
     cid, file_index, sei = ds.event_identity(0)
     assert cid == 5
@@ -211,9 +198,7 @@ def test_event_identity_shape(tmp_path):
 
 def test_wrapper_splits_the_tail_off(tmp_path):
     """The post-Collect tail is batch_transform here too, not run per event."""
-    from pimm_data import MultiModalEventDataset
-    from pimm_data.testing import make_jaxtpc_sample
-    root = make_jaxtpc_sample(str(tmp_path / 'j'), n_events=2)
+    root = _campaign(tmp_path / 'j', 2)
     ds = MultiModalEventDataset(
         _SRC, [dict(root=root)],
         transform=[dict(type='Collect', part='step', keys=('coord',),

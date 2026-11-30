@@ -1,0 +1,98 @@
+# The doraemon LArTPC production in pimm-data
+
+The format dprod writes (edep-sim -> JAXTPC wire / pixel -> pysupera; spec:
+JAXTPC `experiments/doraemon_sizes/proposed/FORMAT_SPEC.md`). `JAXTPCDataset`
+reads exactly these files, as written; it reads no other layout.
+
+```python
+from pimm_data import JAXTPCDataset
+
+root = '/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data'
+ds = JAXTPCDataset(root, 'wire',                  # or 'pixel'
+                   tasks='*',                     # task tokens / patterns: the split unit
+                   modalities=('step', 'hits'), labels='all',
+                   keypoints=('all', 'fragment'))
+```
+
+Runnable examples on that campaign: `examples/doraemon/`.
+
+## Files
+
+```
+<root>/edepsim/<bucket>/edepsim_<job>_step.h5                one per edep-sim job (200 events)
+<root>/jaxtpc_<ro>/<bucket>/jaxtpc_<ro>_<task>/{step_deposit,hits,sensor}/*.h5
+<root>/supera_<ro>/<bucket>/supera_<ro>_<task>/supera_<ro>_<task>.h5
+```
+
+A task (`j000000-000004`) merges 5 edep-sim jobs (1,000 events); JAXTPC and
+pysupera write one file per task. The task's files pair by the task token
+(`_joint_index`); each event's steps are found by its campaign-unique
+`event_id` (`/dprod/events`) in the step files of the task's jobs.
+`production_files(root, readout, tasks)` lists them; `JAXTPCDataset` calls it.
+A task missing a file or an event missing from a file raises
+(`allow_partial=True` reads what every modality has); an event whose step file
+is missing always raises. `campaign_tasks(root, readout)` lists the tasks whose
+files are all written (a campaign still running has some that are not).
+Files are blosc-compressed: h5py needs `hdf5plugin`.
+
+| file | content | part |
+|---|---|---|
+| edep-sim step | every Geant4 step: `positions` (float32 mm), `de`, `dx`, `theta`, `phi`, `t` (ns), `p`, `track_id` | `step`: `coord`, `energy`, `dx`, `theta`, `phi`, `t0_us`, `p`, `track_id` |
+| `step_deposit` | per volume: `step_index` (rows, diff-coded), `charge`, `photons`, `group_runs`, `in_window` bits | on `step`: `volume_id` (-1: no volume), `group`, `charge`, `photons` (NaN outside), `in_window` (1: reaches a plane inside the window), `qs` (share of its group's charge) |
+| `hits` | per plane: `group_ids` (1-based), `group_sizes`, `group_center_*`, `offset_*`, `charge` (int32 x `scale_factor`) | `hits`: `coord`, `energy` (wire: electrons, pixel: electron/us), `plane_id`, `group` |
+| `sensor` | per plane: delta-coded cells, `values` (wire: uint16 ADC, pedestal attr; pixel: int32) | `sensor`: `coord`, `energy` (pedestal subtracted), `plane_id`, dense-path geometry |
+| label | `particles`, `interactions`, per volume `fragment_id`, `is_le` per group | `particle`, `interaction` tables; `group.fragment` |
+
+## Groups and labels
+
+`group` has one row per JAXTPC group, event-wide (each volume's groups follow
+those of the volumes before it). `step.group` and `hits.group` reference it, so
+steps and hits are linked with or without the label file. With it,
+`group.fragment` references `particle`.
+
+Truth chain: step row -> `step_deposit` group -> label `volume_V/fragment_id[g-1]`
+-> fragment row -> instance -> interaction. A group can carry hits and still
+have no fragment (-1): measured on f3_10k pixel event 999, 534 such groups;
+wire event 437, none. Their points are unlabelled. A point's labels are its group's,
+resolved once per group and gathered per point (`_resolve.resolve_by_group`).
+Labels: `docs/LABELS.md`.
+
+Label columns (`JAXTPCLabelReader`): `frag_id` -> `fragment`, `inst_id` ->
+`instance`, `frag_inst_id` -> `fragment_instance`, `parent_id` -> `parent`,
+`ancestor_id` -> `ancestor`, `interaction_id` -> `interaction`,
+`frag_*` / `inst_*` -> `fragment_*` / `instance_*`; `track_id`,
+`parent_track_id` keep theirs. Ids are rows (checked). `reaction` is text.
+
+## Keypoints
+
+`keypoints=` gives pysupera's points in 3D: particle first / last, interaction
+vertex (`'all'`), fragment first / last (`'fragment'`). A fragment row that heads
+an instance holds the instance's point, so a head fragment has a fragment
+keypoint only when its instance has no other non-LE fragment.
+`keypoint_fragment` is the fragment row (the id space of `instance_fragment`),
+`keypoint_particle` its instance.
+
+## Options
+
+`volume=N` (one volume's steps, planes and groups), `in_window_only=True` (only
+the steps that reach a plane of this readout inside its window; `qs` stays the
+share of the whole group's charge), `include_physics=False` (`coord`, `energy`,
+`track_id`, `volume_id`, `group`, `in_window`, `qs` only).
+
+Hits against the sensor (a group's hits are kept where its own share passes
+the hits threshold, the sensor where the sum of all groups passes the sensor
+threshold, so the two do not cover the same cells):
+`hits_on_sensor_only=True` drops the hits on no sensor cell;
+`sensor_group=True` gives each sensor cell `group`, that of its
+largest-|charge| hit (-1: no hit), so `labels=` label sensor cells;
+`sensor_from_hits=True` (pixel only) builds `sensor` from the hits instead of
+the sensor file — per cell the sum of every group's charge, kept where
+`|sum|` passes the hits file's `sensor_threshold` (a number: that threshold) —
+with `group` on every cell.
+
+## Compared with LUCiD WAND
+
+WAND's step also carries a per-segment track id, and its labels hang off Geant4
+tracks (`per_track` -> `per_particle`). Here labels hang off JAXTPC groups,
+because pysupera labels groups; `track_id` is on each step for joins to the
+mctruth file only.

@@ -21,11 +21,14 @@ _SSL = {'global_coord', 'global_offset', 'global_feat',
 
 # (recipe, train-spec overrides for the tiny fixture, required flat keys)
 _JAXTPC = [
-    ('jaxtpc/semseg_5cls.py', dict(min_deposits=0),
+    ('jaxtpc/semseg_5cls.py', dict(),
      {'step_coord', 'step_grid_coord', 'step_segment_motif', 'step_feat',
       'step_offset'}),
-    ('jaxtpc/ssl_step.py', dict(min_deposits=0), _SSL),
+    ('jaxtpc/ssl_step.py', dict(), _SSL),
     ('jaxtpc/ssl_sensor.py', dict(), _SSL),
+    ('jaxtpc/final_panoptic.py', dict(),
+     {'step_coord', 'step_grid_coord', 'step_segment_motif',
+      'step_instance_particle', 'step_feat', 'step_offset'}),
 ]
 _LUCID = [
     ('lucid/perpmt_seg_hits.py', dict(),
@@ -55,7 +58,9 @@ def _collate(ds):
 @pytest.mark.parametrize('rel,override,required', _JAXTPC,
                          ids=[r[0] for r in _JAXTPC])
 def test_jaxtpc_recipes(jaxtpc_data_root, rel, override, required):
-    ds = _load_train(rel, data_root=jaxtpc_data_root, split='', **override)
+    # tasks='*': the recipe's task split was globbed under its own root
+    ds = _load_train(rel, data_root=jaxtpc_data_root, readout='wire',
+                     tasks='*', **override)
     keys, _ = _collate(ds)
     assert required <= keys, f"{rel}: missing {required - keys}"
 

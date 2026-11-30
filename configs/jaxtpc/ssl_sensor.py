@@ -3,13 +3,21 @@
 CAMPAIGN.md: JAXTPC | Raw-readout SSL | modalities=('sensor',), no labels.
 Multi-crop SSL on the sparse wire/pixel readout point cloud. NOTE: sensor `coord`
 is detector-index space — 2D (wire, time) for wire readout, 3D for pixel
-(auto-detected) — so coord NORMALIZATION is readout-dependent and left to the
+(DORAEMON_READOUT) — so coord NORMALIZATION is readout-dependent and left to the
 lift-into-pimm step; MultiCrop's distance-based cropping is scale-invariant, so
 it operates on raw coord here. Data-loading half only; model is a placeholder.
 """
 import os
 
-_data_root = os.environ.get("JAXTPC_DATA_ROOT", "/path/to/jaxtpc/production")
+from pimm_data import campaign_tasks
+
+_root = os.environ.get(
+    "DORAEMON_ROOT",
+    "/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data")
+_ro = os.environ.get("DORAEMON_READOUT", "wire")
+# split by task (1,000 events each): the last task is val
+_tasks = campaign_tasks(_root, _ro) if os.path.isdir(_root) else []   # complete tasks; the last is val
+
 # No geometric view-aug: sensor coord is detector-index space (2D/3D), where
 # rotations/flips are not meaningful — leave per-readout aug to the pimm lift.
 transform = [
@@ -28,11 +36,11 @@ transform = [
     }),
 ]
 data = dict(
-    train=dict(type="JAXTPCDataset", data_root=_data_root, split="train",
-               dataset_name="sim", modalities=("sensor",), transform=transform,
+    train=dict(type="JAXTPCDataset", data_root=_root, readout=_ro,
+               tasks=_tasks[:-1], modalities=("sensor",), transform=transform,
                max_len=-1),
-    val=dict(type="JAXTPCDataset", data_root=_data_root, split="val",
-             dataset_name="sim", modalities=("sensor",), transform=transform,
+    val=dict(type="JAXTPCDataset", data_root=_root, readout=_ro,
+             tasks=_tasks[-1:], modalities=("sensor",), transform=transform,
              max_len=1000),
 )
 # model = dict(...)  # placeholder (SSL backbone).

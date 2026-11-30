@@ -24,7 +24,7 @@ _WL = {'U': (0.42, 4.63), 'V': (0.42, 4.63), 'Y': (2.33, 2.33)}
 
 def _ds(root, B=2):
     return JAXTPCDataset(
-        data_root=root, split='', dataset_name='sim', modalities=('sensor',),
+        data_root=root, readout='wire', modalities=('sensor',),
         max_len=B, wire_lengths_per_plane=_WL,
         transform=[dict(type='Collect', part='sensor',
                         keys=('wire', 'time', 'value', 'plane_gid'))])
@@ -100,7 +100,7 @@ def test_todevice_only_is_move_no_dense(jaxtpc_data_root):
 
 
 def test_densify_under_volume_filter(jaxtpc_data_root):
-    ds = JAXTPCDataset(data_root=jaxtpc_data_root, split='', dataset_name='sim',
+    ds = JAXTPCDataset(data_root=jaxtpc_data_root, readout='wire',
                        modalities=('sensor',), volume=1, max_len=2,
                        wire_lengths_per_plane=_WL,
                        transform=[dict(type='Collect', part='sensor',

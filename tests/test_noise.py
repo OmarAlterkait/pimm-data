@@ -30,8 +30,8 @@ from pimm_data.detector_transforms import Densify
 
 
 
-def _sensor_sample(root, **kw):
-    ds = JAXTPCDataset(data_root=root, split='', dataset_name='sim',
+def _sensor_sample(root, readout='wire', **kw):
+    ds = JAXTPCDataset(data_root=root, readout=readout,
                        modalities=('sensor',), max_len=2, **kw)
     return ds.get_data(0)['sensor']
 
@@ -65,7 +65,7 @@ def test_densify_reconstructs_grid(jaxtpc_data_root):
 
 
 def test_densify_pixel_raises(jaxtpc_pixel_data_root):
-    sub = _sensor_sample(jaxtpc_pixel_data_root)
+    sub = _sensor_sample(jaxtpc_pixel_data_root, 'pixel')
     pipe = Compose([dict(type='Apply', on='sensor',
                          transforms=[dict(type='Densify', on_pixel='raise')])])
     with pytest.raises(ValueError):
@@ -94,7 +94,7 @@ def test_sensor_flat_scatter_inputs(jaxtpc_data_root):
 
 def test_plane_geometry_registry(jaxtpc_data_root):
     ds = JAXTPCDataset(
-        data_root=jaxtpc_data_root, split='', dataset_name='sim',
+        data_root=jaxtpc_data_root, readout='wire',
         modalities=('sensor',), max_len=2,
         wire_lengths_per_plane={'U': (0.42, 4.63), 'V': (0.42, 4.63),
                                 'Y': (2.33, 2.33)})

@@ -30,11 +30,6 @@ TRANSFORMS = Registry("transforms")
 _DEFAULT_INDEX_VALID_KEYS = [
     "coord", "color", "normal", "strength", "energy", "local_shape",
     "momentum",
-    # JAXTPCDataset physics columns
-    "track_ids", "group_ids", "pdg", "volume_id", "interaction_ids",
-    "ancestor_track_ids", "charge", "photons", "qs_fractions", "qs",
-    "in_window", "t0_us",
-    "dx", "theta", "phi",
     "vertex",
 ]
 
@@ -441,6 +436,9 @@ class ToTensor(object):
             return data
         elif isinstance(data, str):
             # note that str is also a kind of sequence, judgement should before sequence
+            return data
+        elif isinstance(data, np.ndarray) and data.dtype.kind in 'USO':
+            # text (an interaction's reaction): no tensor form; passes as is
             return data
         elif isinstance(data, int):
             return torch.LongTensor([data])

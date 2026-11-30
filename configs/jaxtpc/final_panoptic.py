@@ -4,8 +4,8 @@ Labels: labels=('pysupera',) = segment_motif (the instance's semantic type; le o
 fragments) + instance_particle, pysupera's own panoptic target (see docs/LABELS.md). LE
 points stay as input with class le and, with le_is_stuff (default), no instance.
 
-Data: a dprod production v1 campaign's data/ directory (edep-sim step + JAXTPC
-step_deposit + pysupera label; docs/PRODUCTION_V1.md), e.g.
+Data: a dprod campaign's data/ directory (edep-sim step + JAXTPC
+step_deposit + pysupera label; docs/DORAEMON.md), e.g.
 DORAEMON_ROOT=/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data,
 DORAEMON_READOUT=wire|pixel. Split by task: the last task is val.
 
@@ -13,16 +13,14 @@ Batch after collate (one row per 3 mm voxel): step_coord (N,3) step_grid_coord (
 step_segment_motif (N,1) step_instance_particle (N,1) step_offset (B,).
 Data-loading half only; the model half is filled when lifted into a pimm config.
 """
-import glob
 import os
 
-from pimm_data import production_files
+from pimm_data import campaign_tasks
 
 _root = os.environ.get("DORAEMON_ROOT", "/path/to/campaign/data")
 _ro = os.environ.get("DORAEMON_READOUT", "wire")
 _center, _scale = [0.0, 0.0, 0.0], 2160.0 * 3 ** 0.5
-_tasks = sorted(os.path.basename(p)[len(f"supera_{_ro}_"):] for p in glob.glob(
-    os.path.join(_root, f"supera_{_ro}", "*", f"supera_{_ro}_*")))
+_tasks = campaign_tasks(_root, _ro) if os.path.isdir(_root) else []   # complete tasks; the last is val
 
 _head = [
     # every step counts: 3 mm voxels on pysupera's grid, energy summed, each voxel
@@ -42,12 +40,10 @@ _collect = dict(type="Collect", parts={"step": dict(
     feat_keys=("coord", "energy"))})
 transform = [dict(type="Apply", on="step", transforms=_head + _aug), _collect]
 test_transform = [dict(type="Apply", on="step", transforms=_head), _collect]
-_common = dict(type="JAXTPCDataset", data_root=_root,
+_common = dict(type="JAXTPCDataset", data_root=_root, readout=_ro,
                modalities=("step",), labels=("pysupera",))
 data = dict(
     num_classes=5, ignore_index=-1, names=["shower", "track", "michel", "delta", "le"],
-    train=dict(_common, files=production_files(_root, _ro, tasks=_tasks[:-1] or "*"),
-               transform=transform, max_len=-1),
-    val=dict(_common, files=production_files(_root, _ro, tasks=_tasks[-1:] or "*"),
-             transform=test_transform, max_len=1000),
+    train=dict(_common, tasks=_tasks[:-1], transform=transform, max_len=-1),
+    val=dict(_common, tasks=_tasks[-1:], transform=test_transform, max_len=1000),
 )

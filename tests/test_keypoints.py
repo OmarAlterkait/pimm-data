@@ -8,39 +8,26 @@
 - a multi-part ``Apply`` makes the same decisions on every part.
 """
 
-import os
-
 import numpy as np
 import pytest
-import torch
 
 from pimm_data import JAXTPCDataset, collate_fn, split_event
 from pimm_data._keypoints import KINDS
-from pimm_data._shard_meta import clear_cache
 from pimm_data.transform import Compose
-from pimm_data.testing import make_jaxtpc_sample
+from pimm_data.testing import SUPERA_INSTANCE_OF
 
-from _format2_helpers import N_EVENTS, _to_tasks
-
-TASK = 'jaxtpc_wire_j000000-000004'
 KP = ('keypoint', 'keypoint_t0_us', 'keypoint_kind', 'keypoint_particle',
       'keypoint_interaction', 'keypoint_mom')
 
 
 @pytest.fixture(scope='module')
-def files(tmp_path_factory):
-    clear_cache()
-    base = tmp_path_factory.mktemp('kp')
-    src = make_jaxtpc_sample(str(base / 'f1'), n_events=N_EVENTS, n_files=1)
-    root = _to_tasks(src, str(base / 'f2'), [TASK])
-    return root, {m: os.path.join(root, 'j*', '*', m, '*.h5')
-                  for m in ('step', 'hits', 'labl')}
+def files(jaxtpc_data_root):
+    return jaxtpc_data_root
 
 
-def _ds(files, **kw):
-    root, f = files
+def _ds(root, **kw):
     kw.setdefault('modalities', ('step',))
-    return JAXTPCDataset(data_root=root, files=f, **kw)
+    return JAXTPCDataset(root, 'wire', **kw)
 
 
 def test_keypoints_are_the_tables_values(files):
@@ -71,10 +58,51 @@ def test_keypoints_are_the_tables_values(files):
                                       np.arange(len(it['x'])))
 
 
-def test_fragment_keypoints_need_the_labels(files):
-    ds = _ds(files, keypoints='fragment')
-    with pytest.raises(ValueError, match='instance rows only'):
-        ds.get_data(0)
+@pytest.mark.parametrize('le_is_stuff,rows', [(True, [1, 3, 4]),
+                                                (False, [1, 2, 3, 4, 5])])
+def test_fragment_keypoints_follow_pysuperas_rows(files, le_is_stuff, rows,
+                                                 jaxtpc_is_synthetic):
+    """A fragment row's own first / last point; a row heading an instance
+    holds the instance's, so a head counts only when its instance has no
+    other non-LE fragment (row 0 heads 0, 3, 4: never); LE fragments (2, 5)
+    are stuff with le_is_stuff. (The fixture's rows.)"""
+    if not jaxtpc_is_synthetic:
+        pytest.skip("the synthetic fixture's particle rows")
+    ds = _ds(files, labels='all', keypoints='fragment', le_is_stuff=le_is_stuff)
+    seen = 0
+    for i in range(len(ds)):
+        s = ds.get_data(i)['step']
+        p = ds.get_data(i)['particle']
+        for which in ('first', 'last'):
+            m = s['keypoint_kind'][:, 0] == KINDS.index(f'fragment_{which}')
+            fin = np.isfinite(p[f'{which}_pos'][:, 0])
+            want = [r for r in rows if fin[r]]
+            got = s['keypoint_fragment'][m, 0].tolist()
+            assert got == want
+            np.testing.assert_allclose(s['keypoint'][m],
+                                       p[f'{which}_pos'][want, :3], rtol=1e-6)
+            np.testing.assert_array_equal(
+                s['keypoint_particle'][m, 0],
+                np.array(SUPERA_INSTANCE_OF)[want])
+            seen += len(got)
+    assert seen > 0
+
+
+def test_fragment_first_point_is_one_of_its_steps(files, jaxtpc_is_synthetic):
+    """Exactly on the fixture; within 0.5 mm on real data (pysupera's point
+    is a step end, the step file holds another point of the step; measured
+    on f3_10k: at most 0.15 mm)."""
+    tol = 1e-3 if jaxtpc_is_synthetic else 0.5
+    ds = _ds(files, labels=('instance_fragment',), keypoints='fragment',
+             le_is_stuff=False)
+    for i in range(len(ds)):
+        s = ds.get_data(i)['step']
+        m = s['keypoint_kind'][:, 0] == KINDS.index('fragment_first')
+        for r, kp in zip(s['keypoint_fragment'][m, 0], s['keypoint'][m]):
+            pts = s['coord'][s['instance_fragment'][:, 0] == r]
+            if not len(pts) and not jaxtpc_is_synthetic:
+                continue    # f3_10k: 29 of 1.47M fragment points own no step
+            assert np.linalg.norm(pts - kp, axis=1).min() < tol
 
 
 def test_geometric_transforms_move_keypoints_with_coord(files):

@@ -1,8 +1,8 @@
 # Loading the doraemon production
 
-The format of production v1: edep-sim -> JAXTPC wire / pixel -> pysupera, run by dprod
+The doraemon production format: edep-sim -> JAXTPC wire / pixel -> pysupera, run by dprod
 (format: JAXTPC `experiments/doraemon_sizes/proposed/FORMAT_SPEC.md`; loader:
-`docs/PRODUCTION_V1.md`). pimm-data reads the files as written.
+`docs/DORAEMON.md`). pimm-data reads the files as written.
 
 The campaign being produced is `doraemon_2026_f3_10k`:
 
@@ -29,6 +29,15 @@ One truth chain, the same in step and hits:
 step row -> step_deposit group -> label `fragment_id` -> fragment row -> instance ->
 interaction. A point's labels are its group's.
 
+## Before you start
+
+- The files are blosc-compressed: h5py needs `hdf5plugin`. The develop image
+  (`/sdf/group/neutrino/images/develop.sif`) does not ship it:
+  `pip install --user hdf5plugin` once (pimm-data raises a clear error without it).
+- The campaign is still being produced (pixel). `campaign_tasks(root, readout)`
+  lists the tasks whose files are all written; the examples and configs read
+  only those.
+
 ## Run it (S3DF)
 
 `site_doraemon.py` hard-codes the campaign location (override with `DORAEMON_ROOT`). Its
@@ -46,6 +55,7 @@ bash examples/doraemon/run_examples.sh wire      # or pixel: every example below
 | `hits_labl.py` | hits | `('pysupera',)` | per-plane 2D panoptic on hit entries |
 | `step_hits_labl.py` | step + hits | `'all'` | correspondence: both reference the same `group` rows; fragment, particle and interaction tables as object targets |
 | `keypoints.py` | step | `'all'` | particle, fragment and vertex keypoints in 3D |
+| `sensor_labl.py` | sensor (pixel) | `('pysupera',)` | the pixel image with a label per cell: `real` (the sensor file, `sensor_group=True`) or `hits` (built from the hits, `sensor_from_hits=True`) |
 | `no_labl.py` | step + hits + sensor | none | self-supervised; step and hits still linked by `group` |
 
 Each one prints one event's parts and a collated batch (or the keypoints).
@@ -54,9 +64,9 @@ Single example: `PYTHONPATH=<repo>/src:examples/doraemon python examples/doraemo
 Without the helper:
 
 ```python
-from pimm_data import JAXTPCDataset, production_files
+from pimm_data import JAXTPCDataset
 root = '/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data'
-ds = JAXTPCDataset(data_root=root, files=production_files(root, 'wire', tasks='j00000*'),
+ds = JAXTPCDataset(root, 'wire', tasks='j00000*',
                    modalities=('step', 'hits'), labels='all', keypoints=('all', 'fragment'))
 ```
 
@@ -125,11 +135,53 @@ a part `keypoint`. They are not projected to hits. See `docs/LABELS.md` (Keypoin
 | step + hits | both, linked by `group` | + labels and the object tables |
 | sensor | readout | (sensor carries no labels) |
 
+## Pixel readout with labels: which to use
+
+The sensor carries no group, so a label reaches a sensor cell through the hits
+in it. Two ways, both pixel (wire hits are before the field response, so they
+neither sum to the wire sensor nor label it):
+
+| | `sensor_group=True` (the sensor file) | `sensor_from_hits=True` (no sensor file) |
+|---|---|---|
+| image | the detector's readout | the sum of the hits per cell, cut at 20 |
+| real cells kept | all | 73.5% (99.1% of the charge) |
+| cells labelled | 76.9% (the rest have no hit: -1) | all of its cells |
+| cells within 10% of the sensor | all (it is the sensor) | 78% of the shared cells |
+| `get_data` with labels | 0.25 s | 0.20 s |
+
+Measured on 20 events of task j000000-000004. Use the sensor file for a model
+meant to read the detector's image; the hits sum when every cell must carry a
+label. `hits_on_sensor_only=True` drops the hits on no sensor cell (2.6% of
+pixel hits, among them every group pysupera left without a fragment).
+
+## Known issues (f3_10k)
+
+- **Pixel sensor is not the sum of the pixel hits.** Hits keep a group's
+  contribution to a cell only when it is at least 10 (electron/us); the sensor
+  sums every group's full contribution and keeps cells of at least 20. Measured
+  on events 0 and 999 of task j000000-000004: 20-26% of sensor cells have no
+  hit (several sub-10 pieces summing over 20, values about 20-56); in about 25%
+  of the cells in both, the sensor is more than 10% above the hits (small cells
+  shared by many groups); 0.4-0.6% of hit cells with a sum of at least 20 are
+  not in the sensor. No time or pixel offset. Wire hits are the collected
+  charge before the field response, so wire hits never sum to the wire sensor.
+- **Pixel groups with hits but no fragment.** pysupera labels pixel from the
+  hits on the sensor, so a group whose cells are all below the sensor
+  threshold gets fragment -1: 0.9% of the groups with hits, 0.06% of the hits
+  (20 events; single steps of about 8 keV, LE scatters and Ar recoils). Their
+  points are -1 (ignored by `ignore_index=-1`). Wire has none.
+- **Pixel hits charge** is in electron/us (mean induced current over a 0.5 us
+  tick), wire in electrons.
+
 ## Checks
 
-- `tests/test_production_v1.py`: the loader on a synthetic campaign laid out as dprod
+- `tests/test_doraemon.py`: the loader on a synthetic campaign laid out as dprod
   writes it (tasks of several edep-sim jobs, format-3 hits, the label file), both
   readouts.
+- `pytest` runs on a synthetic campaign; `JAXTPC_DATA_ROOT=<campaign>/data pytest
+  tests/test_jaxtpc*.py tests/test_keypoints.py` runs the same tests on the real one.
+- Validation scripts (join, labels, keypoints, read time, the pixel sensor vs
+  hits checks): `/sdf/data/neutrino/omara/production_v1_loader/`.
 - On the chain test campaign (200 events, both readouts) every step group held one
   Geant4 track, no step fell outside a volume, and fragment first points lay a median
   0.03-0.04 mm from their nearest step (`/sdf/data/neutrino/omara/production_v1_loader`).

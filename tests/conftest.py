@@ -1,14 +1,14 @@
 """Shared pytest fixtures.
 
-Default: tests run against a synthetic v3 dataset written to a session-
-scoped tmp dir by :mod:`pimm_data.testing`. No external data is needed —
-a fresh clone can run the full suite end-to-end.
+Default: tests run against synthetic data written to a session-scoped tmp
+dir by :mod:`pimm_data.testing`. No external data is needed — a fresh clone
+can run the full suite end-to-end.
 
-Override: point ``JAXTPC_DATA_ROOT`` / ``LUCID_DATA_ROOT`` at a real v3
-dataset to run the same tests against production output. The fixture
-validates the v3 layout (all of ``step``/``sensor``/``hits``/``labl`` must
-be present) and skips with a descriptive reason if the override is
-incomplete.
+Override: point ``JAXTPC_DATA_ROOT`` / ``JAXTPC_PIXEL_DATA_ROOT`` at a dprod
+campaign's ``data/`` directory (``.../doraemon_2026_f3_10k/data``; the tests
+read its first complete task, or ``JAXTPC_TASK``), or
+``LUCID_DATA_ROOT`` at a real v3 LUCiD dataset, to run the same tests on
+production output.
 
 Tests that only make sense on real data should use
 ``@pytest.mark.real_data_only`` — it auto-skips when we fall back to the
@@ -37,34 +37,49 @@ try:
 except Exception:                      # absent, broken, or unimportable — fine
     pass
 
-from pimm_data.testing import (make_jaxtpc_sample, make_lucid_sample,
+from pimm_data.testing import (make_production_sample, make_lucid_sample,
                                make_optical_sample)
 
-_REQUIRED_SUBDIRS = ('step', 'sensor', 'hits', 'labl')
+_LUCID_SUBDIRS = ('step', 'sensor', 'hits', 'labl')
 
 
-def _validate_override(path):
-    if not os.path.isdir(path):
-        return None, f"root not found: {path}"
-    missing = [d for d in _REQUIRED_SUBDIRS
-               if not os.path.isdir(os.path.join(path, d))]
-    if missing:
-        return None, (f"{path} is not a v3 layout "
-                      f"(missing: {', '.join(missing)})")
-    return path, None
+def _lucid_root(tmp_path_factory):
+    override = os.environ.get('LUCID_DATA_ROOT')
+    if override:
+        missing = [d for d in _LUCID_SUBDIRS
+                   if not os.path.isdir(os.path.join(override, d))]
+        if missing:
+            pytest.skip(f"LUCID_DATA_ROOT={override} lacks {missing}")
+        return override
+    root = str(tmp_path_factory.mktemp('lucid_synth'))
+    make_lucid_sample(root)
+    return root
 
 
-def _resolve_root(env_var, tmp_path_factory, builder, subdir):
-    """Return (root_path, is_synthetic)."""
+def _one_task(root, readout, out):
+    """A campaign of the first complete task of ``root`` (symlinks to its
+    files), so the tests read real data without indexing all of it."""
+    from pimm_data import campaign_tasks, production_files
+    task = os.environ.get('JAXTPC_TASK') or campaign_tasks(root, readout)[0]
+    for paths in production_files(root, readout, tasks=task).values():
+        for p in paths:
+            dst = os.path.join(out, os.path.relpath(p, root))
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            os.symlink(p, dst)
+    return out
+
+
+def _campaign_root(env_var, readout, tmp_path_factory):
+    """A dprod campaign ``data/`` root holding ``readout``: the env var's,
+    else a synthetic one."""
     override = os.environ.get(env_var)
     if override:
-        path, reason = _validate_override(override)
-        if path is None:
-            pytest.skip(f"{env_var}={override} rejected ({reason})")
-        return path, False
-    root = str(tmp_path_factory.mktemp(subdir))
-    builder(root)
-    return root, True
+        if not os.path.isdir(os.path.join(override, f'jaxtpc_{readout}')):
+            pytest.skip(f"{env_var}={override} has no jaxtpc_{readout}/")
+        return _one_task(override, readout,
+                         str(tmp_path_factory.mktemp(f'campaign_{readout}')))
+    return make_production_sample(
+        str(tmp_path_factory.mktemp(f'production_{readout}')), readout)
 
 
 def pytest_configure(config):
@@ -93,31 +108,20 @@ def pytest_collection_modifyitems(config, items):
 
 @pytest.fixture(scope='session')
 def jaxtpc_data_root(tmp_path_factory):
-    path, _ = _resolve_root('JAXTPC_DATA_ROOT', tmp_path_factory,
-                            make_jaxtpc_sample, 'jaxtpc_synth')
-    return path
+    """A campaign ``data/`` root with the wire readout
+    (``JAXTPCDataset(root, 'wire', ...)``)."""
+    return _campaign_root('JAXTPC_DATA_ROOT', 'wire', tmp_path_factory)
 
 
 @pytest.fixture(scope='session')
 def jaxtpc_pixel_data_root(tmp_path_factory):
-    """Pixel-readout JAXTPC dataset.
-
-    Prefers ``JAXTPC_PIXEL_DATA_ROOT`` when set; otherwise falls back
-    to a synthetic pixel fixture. Pixel-specific tests should request
-    this fixture instead of ``jaxtpc_data_root``.
-    """
-    from functools import partial
-    builder = partial(make_jaxtpc_sample, readout_type='pixel')
-    path, _ = _resolve_root('JAXTPC_PIXEL_DATA_ROOT', tmp_path_factory,
-                            builder, 'jaxtpc_pixel_synth')
-    return path
+    """A campaign ``data/`` root with the pixel readout."""
+    return _campaign_root('JAXTPC_PIXEL_DATA_ROOT', 'pixel', tmp_path_factory)
 
 
 @pytest.fixture(scope='session')
 def lucid_data_root(tmp_path_factory):
-    path, _ = _resolve_root('LUCID_DATA_ROOT', tmp_path_factory,
-                            make_lucid_sample, 'lucid_synth')
-    return path
+    return _lucid_root(tmp_path_factory)
 
 
 @pytest.fixture(scope='session')
