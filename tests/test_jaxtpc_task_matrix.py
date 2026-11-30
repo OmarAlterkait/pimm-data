@@ -1,305 +1,195 @@
-"""Task-matrix combination tests for JAXTPCDataset nested output.
+"""What JAXTPCDataset emits for every modality set, with and without labels.
 
-Drives the schema defined in pimm-data's refactor: every combination
-produces a nested dict {'step': {...}, 'sensor': {...}, 'hits': {...},
-'labl': {...}, 'bridges': {...}, 'name', 'split'}. Missing modalities
-have no top-level key. No bare 'coord', no flat namespaced aliases.
-
-Rows cross-reference the modality matrix in README §Modality combinations.
+Point clouds are the modalities asked for. ``group`` (the JAXTPC group, the
+key step and hits share) exists whenever something defines it: hits, or
+labl. The label tables and the named per-point labels come with ``labels=``
+only, and only on step/hits. No bare top-level point keys.
 """
 
+from itertools import combinations
+
 import numpy as np
+
 import pytest
 
 from pimm_data import JAXTPCDataset
 
+MODS = ('step', 'sensor', 'hits')
+COMBOS = [c for n in (1, 2, 3) for c in combinations(MODS, n)]
+TABLES = {'track', 'particle', 'interaction'}
+
 
 def make_ds(root, modalities, **kw):
-    defaults = dict(data_root=root, split='', dataset_name='sim',
-                    modalities=modalities)
-    defaults.update(kw)
-    return JAXTPCDataset(**defaults)
+    return JAXTPCDataset(data_root=root, split='', dataset_name='sim',
+                         modalities=modalities, **kw)
 
 
-def _assert_point_cloud(sub, expect_dim, labeled=False,
-                        extra_required=()):
-    """Every point-cloud sub-dict has coord/energy/plane_id consistent."""
-    assert 'coord' in sub, f"missing coord in sub-dict keys: {list(sub)}"
-    assert sub['coord'].ndim == 2
-    assert sub['coord'].shape[1] == expect_dim, \
-        f"coord dim {sub['coord'].shape[1]} != {expect_dim}"
-    n = sub['coord'].shape[0]
-    assert sub['energy'].shape == (n, 1)
-    if 'plane_id' in sub:
-        assert sub['plane_id'].shape == (n, 1)
-    if labeled:
-        assert 'segment' in sub and sub['segment'].shape == (n,)
-        assert 'instance' in sub and sub['instance'].shape == (n,)
-    for k in extra_required:
-        assert k in sub, f"missing {k} in {list(sub)}"
+def _cases():
+    for mods in COMBOS:
+        yield mods, None
+        if {'step', 'hits'} & set(mods):
+            yield mods, ('segment_motif', 'instance_fragment')
 
 
-def _top_keys(d):
-    return set(d.keys()) - {'name', 'split'}
+@pytest.mark.parametrize('mods,labels', list(_cases()), ids=str)
+def test_matrix(jaxtpc_data_root, mods, labels):
+    d = make_ds(jaxtpc_data_root, mods, labels=labels).get_data(0)
+    grouped = 'hits' in mods or labels is not None
+    want = set(mods) | ({'group'} if grouped else set()) \
+        | (TABLES if labels else set())
+    assert set(d) - {'name', 'split'} == want
+    for part, dim in (('step', 3), ('sensor', 2), ('hits', 2)):
+        if part not in d:
+            continue
+        sub = d[part]
+        n = len(sub['coord'])
+        assert sub['coord'].shape == (n, dim) and sub['energy'].shape == (n, 1)
+        labelled = labels is not None and part != 'sensor'
+        named = {k for k in sub if k.startswith(('segment', 'instance'))}
+        assert named == (set(labels) if labelled else set())
+        for k in named:
+            assert sub[k].shape == (n, 1)
+        if part != 'sensor':
+            assert ('group' in sub) == grouped
+            if grouped:
+                assert sub['group'].shape == (n,)
+                assert sub['_roles']['group'] == ('ref', 'group')
+    if grouped and not labels:
+        assert set(d['group']) == {'volume', '_roles'}  # nothing above it
 
 
-# ---------- Row 1 / 4: SSL raw sensor / real-data inference ----------
-
-def test_row1_ssl_raw_sensor(jaxtpc_data_root):
-    """sensor only — sensor cloud, no bridges, no labl, no labels."""
-    ds = make_ds(jaxtpc_data_root, modalities=('sensor',))
-    d = ds.get_data(0)
-    assert _top_keys(d) == {'sensor'}
-    _assert_point_cloud(d['sensor'], expect_dim=2)
-    assert 'segment' not in d['sensor']
-    assert 'raw' in d['sensor']
-    # raw is nested per plane
-    some_plane = next(iter(d['sensor']['raw']))
-    assert {'wire', 'time', 'value'} <= set(d['sensor']['raw'][some_plane])
-
-
-# ---------- Row 2: SSL on clean inst ----------
-
-def test_row2_ssl_hits(jaxtpc_data_root):
-    """hits only — hits cloud + bridges, no labels."""
-    ds = make_ds(jaxtpc_data_root, modalities=('hits',))
-    d = ds.get_data(0)
-    assert _top_keys(d) == {'hits', 'bridges'}
-    _assert_point_cloud(d['hits'], expect_dim=2, extra_required=('instance',))
-    assert 'segment' not in d['hits']
-    assert 'raw' in d['hits']
-    # bridges populated (per-volume)
-    assert any(k.startswith('group_to_track_v') for k in d['bridges'])
-    assert any(k.startswith('deposit_to_group_v') for k in d['bridges'])
+@pytest.mark.parametrize('kw,match', [
+    (dict(modalities=('sensor',), labels='segment_motif'), 'neither'),
+    (dict(modalities=('step', 'labl')), 'Unknown'),
+    (dict(modalities=()), 'empty'),
+    (dict(modalities=('step',), labels='motif'), 'labels='),
+    (dict(modalities=('step',), labels=()), 'labels='),
+    (dict(modalities=('step',), momentum='first'), 'needs labels='),
+    (dict(modalities=('step',), labels='momentum', momentum='end'), 'momentum'),
+])
+def test_rejected(jaxtpc_data_root, kw, match):
+    with pytest.raises(ValueError, match=match):
+        JAXTPCDataset(data_root=jaxtpc_data_root, split='', **kw)
 
 
-# ---------- Row 3 / 11: SSL on seg / per-deposit regression ----------
-
-def test_row3_ssl_step(jaxtpc_data_root):
-    """step only — 3D cloud with physics, no labels."""
-    ds = make_ds(jaxtpc_data_root, modalities=('step',))
-    d = ds.get_data(0)
-    assert _top_keys(d) == {'step'}
-    _assert_point_cloud(d['step'], expect_dim=3)
-    assert 'segment' not in d['step']
-    assert 'instance' not in d['step']
-
-
-def test_row11_physics_regression(jaxtpc_data_root):
-    """seg with include_physics — charge/photons/dx/theta etc present."""
-    ds = make_ds(jaxtpc_data_root, modalities=('step',),
-                 include_physics=True)
-    d = ds.get_data(0)
-    for key in ('dx', 'theta', 'phi', 't0_us', 'charge', 'photons'):
-        if key in d['step']:
-            assert d['step'][key].shape == (d['step']['coord'].shape[0], 1), \
-                f"{key} shape unexpected"
-
-
-# ---------- Row 5: sensor + inst (denoising) ----------
-
-def test_row5_denoising(jaxtpc_data_root):
-    """sensor + hits — both clouds in parallel, bridges present, no labels."""
-    ds = make_ds(jaxtpc_data_root, modalities=('sensor', 'hits'))
-    d = ds.get_data(0)
-    assert _top_keys(d) == {'sensor', 'hits', 'bridges'}
-    _assert_point_cloud(d['sensor'], expect_dim=2)
-    _assert_point_cloud(d['hits'], expect_dim=2, extra_required=('instance',))
-    assert 'segment' not in d['sensor']
-    assert 'segment' not in d['hits']
+def test_labels_are_exactly_what_is_asked(jaxtpc_data_root):
+    one = make_ds(jaxtpc_data_root, ('step', 'hits'),
+                  labels='segment_pid').get_data(0)
+    every = make_ds(jaxtpc_data_root, ('step', 'hits'),
+                    labels='all').get_data(0)
+    for on in ('step', 'hits'):
+        assert {k for k in one[on] if k.startswith(('segment', 'instance'))} \
+            == {'segment_pid'}
+        # 'all' is the five per-point labels; the broadcast object keys only
+        # when named
+        assert {k for k in every[on] if k.startswith(('segment', 'instance'))
+                or k in ('is_primary', 'momentum', 'vertex')} == {
+            'segment_motif', 'segment_pid', 'instance_fragment',
+            'instance_particle', 'instance_interaction'}
+        # a label does not depend on which others were asked for
+        assert (one[on]['segment_pid'] == every[on]['segment_pid']).all()
+    obj = make_ds(jaxtpc_data_root, ('step', 'hits'),
+                  labels=('segment_pdg', 'is_primary', 'momentum',
+                          'vertex')).get_data(0)
+    for on in ('step', 'hits'):
+        assert {'segment_pdg', 'is_primary', 'momentum', 'vertex'} <= set(obj[on])
 
 
-# ---------- Row 6 / 10: sensor + seg ----------
-
-def test_row6_sensor_step(jaxtpc_data_root):
-    """sensor + step — no direct bridge today but both clouds must load."""
-    ds = make_ds(jaxtpc_data_root, modalities=('sensor', 'step'))
-    d = ds.get_data(0)
-    assert _top_keys(d) == {'sensor', 'step'}
-    _assert_point_cloud(d['sensor'], expect_dim=2)
-    _assert_point_cloud(d['step'], expect_dim=3)
-
-
-# ---------- Row 7: supervised on inst ----------
-
-def test_row7_supervised_hits(jaxtpc_data_root):
-    """hits + labl — hits cloud with segment/instance, labl tables."""
-    ds = make_ds(jaxtpc_data_root, modalities=('hits', 'labl'),
-                 label_key='pdg')
-    d = ds.get_data(0)
-    assert _top_keys(d) == {'hits', 'labl', 'bridges'}
-    _assert_point_cloud(d['hits'], expect_dim=2, labeled=True)
-    # labl is per-volume
-    assert all(vk.startswith('v') for vk in d['labl'])
-    some_vol = next(iter(d['labl']))
-    assert 'track_ids' in d['labl'][some_vol]
+def test_pid_is_constant_on_particles_motif_on_fragments(jaxtpc_data_root):
+    """The panoptic pairs: a class is a property of one instance level."""
+    s = make_ds(jaxtpc_data_root, ('step',), labels='all',
+                le_is_stuff=False).get_data(0)['step']
+    for cls, inst in (('segment_motif', 'instance_fragment'),
+                      ('segment_pid', 'instance_particle'),
+                      ('segment_pid', 'instance_fragment')):
+        c, i = s[cls][:, 0], s[inst][:, 0]
+        for r in np.unique(i[i >= 0]):
+            assert len(np.unique(c[i == r])) == 1, (cls, inst, r)
 
 
-# ---------- Row 8: supervised on seg ----------
-
-def test_row8_supervised_step(jaxtpc_data_root):
-    """step + labl — 3D with segment/instance from labl FK."""
-    ds = make_ds(jaxtpc_data_root, modalities=('step', 'labl'),
-                 label_key='pdg')
-    d = ds.get_data(0)
-    assert _top_keys(d) == {'step', 'labl'}
-    _assert_point_cloud(d['step'], expect_dim=3, labeled=True)
-    some_vol = next(iter(d['labl']))
-    assert 'deposit_to_track' in d['labl'][some_vol]
-
-
-# ---------- Row 9: 2D end-to-end ----------
-
-def test_row9_2d_end_to_end(jaxtpc_data_root):
-    """sensor + hits + labl — denoising target with supervision on hits."""
-    ds = make_ds(jaxtpc_data_root,
-                 modalities=('sensor', 'hits', 'labl'),
-                 label_key='pdg')
-    d = ds.get_data(0)
-    assert _top_keys(d) == {'sensor', 'hits', 'labl', 'bridges'}
-    _assert_point_cloud(d['sensor'], expect_dim=2)
-    _assert_point_cloud(d['hits'], expect_dim=2, labeled=True)
-    assert 'segment' not in d['sensor']  # sensor never carries labels
-
-
-# ---------- Row 10: 3D end-to-end ----------
-
-def test_row10_3d_end_to_end(jaxtpc_data_root):
-    """sensor + step + labl — sensor to 3D supervised reconstruction."""
-    ds = make_ds(jaxtpc_data_root,
-                 modalities=('sensor', 'step', 'labl'),
-                 label_key='pdg')
-    d = ds.get_data(0)
-    assert _top_keys(d) == {'sensor', 'step', 'labl'}
-    _assert_point_cloud(d['sensor'], expect_dim=2)
-    _assert_point_cloud(d['step'], expect_dim=3, labeled=True)
+def test_mix_merges_pairs_by_roles(jaxtpc_data_root):
+    """Mix3D on a Collect-ed batch merges events 2i, 2i+1 by
+    offsets alone; instance ids are label-role, so the pair never shares
+    one, -1 stays -1, and the group refs still point into the merged table."""
+    import torch
+    from pimm_data import Mix3D, collate_fn
+    lab = ('segment_motif', 'instance_fragment', 'instance_particle')
+    ds = make_ds(jaxtpc_data_root, ('step', 'hits'), labels=lab, transform=[
+        dict(type='Collect', parts={
+            'step': dict(keys=('coord', 'group') + lab, feat_keys=('coord',)),
+            'group': dict(keys=('volume',), offset_keys_dict=dict(offset='volume')),
+        })])
+    ev = [ds[i] for i in range(2)]
+    plain = collate_fn(ev)
+    mixed = Mix3D(prob=1.0)(collate_fn(ev))
+    assert mixed['step_offset'].tolist() == [len(plain['step_coord'])]
+    assert mixed['group_offset'].tolist() == [len(plain['group_volume'])]
+    n0 = int(plain['step_offset'][0])
+    for k in lab[1:]:
+        v = mixed[f'step_{k}'].reshape(-1)
+        a, b = v[:n0], v[n0:]
+        assert not set(a[a >= 0].tolist()) & set(b[b >= 0].tolist())
+        raw = torch.cat([e[f'step_{k}'] for e in ev]).reshape(-1)
+        assert torch.equal(v < 0, raw < 0)
+    g = mixed['step_group']
+    assert g.max() < len(mixed['group_volume'])
 
 
-# ---------- Row 13: joint multi-task (all four) ----------
-
-def test_row13_joint_multitask(jaxtpc_data_root):
-    """All four modalities — every cloud labeled where possible."""
-    ds = make_ds(jaxtpc_data_root,
-                 modalities=('step', 'sensor', 'hits', 'labl'),
-                 label_key='pdg')
-    d = ds.get_data(0)
-    assert _top_keys(d) == {'step', 'sensor', 'hits', 'labl', 'bridges'}
-    _assert_point_cloud(d['step'], expect_dim=3, labeled=True)
-    _assert_point_cloud(d['sensor'], expect_dim=2)
-    _assert_point_cloud(d['hits'], expect_dim=2, labeled=True)
-
-
-# ---------- Invalid combinations (see README §Modality combinations) ----------
-
-def test_invalid_sensor_plus_labl_only(jaxtpc_data_root):
-    """sensor+labl alone must raise — no bridge to attach labels."""
-    with pytest.raises(ValueError, match=r"hits|bridging|sensor"):
-        make_ds(jaxtpc_data_root, modalities=('sensor', 'labl'))
-
-
-def test_invalid_labl_only(jaxtpc_data_root):
-    """labl alone must raise — dimension table has nothing to join."""
-    with pytest.raises(ValueError, match=r"dimension|labl"):
-        make_ds(jaxtpc_data_root, modalities=('labl',))
+def test_bare_collect_batches_like_the_namespaced_form(jaxtpc_data_root):
+    """Collect(part=) (bare keys, pimm's configs) carries roles too: instance
+    ids are compacted and batch-unique, and mixing merges pairs; only a
+    pipeline that never Collects refuses Mix3D."""
+    import pytest as _pt
+    import torch
+    from pimm_data import Mix3D, collate_fn
+    lab = ('segment_motif', 'instance_particle')
+    tf = [dict(type='Collect', part='step', keys=('coord',) + lab,
+               feat_keys=('coord', 'energy'))]
+    bare = make_ds(jaxtpc_data_root, ('step',), labels=lab, transform=tf)
+    ns = make_ds(jaxtpc_data_root, ('step',), labels=lab, transform=[
+        dict(type='Collect', parts={'step': dict(keys=('coord',) + lab,
+                                                 feat_keys=('coord', 'energy'))})])
+    ev_b, ev_n = [bare[i] for i in range(2)], [ns[i] for i in range(2)]
+    for mix in (0, 1.0):
+        m = Mix3D(prob=mix)
+        b, n = m(collate_fn(ev_b)), m(collate_fn(ev_n))
+        assert torch.equal(b['offset'], n['step_offset'])
+        for k in ('coord', 'feat') + lab:
+            assert torch.equal(b[k], n[f'step_{k}']), (k, mix)
+    raw = make_ds(jaxtpc_data_root, ('step',))
+    with _pt.raises(ValueError, match='_roles'):
+        Mix3D(prob=1.0)(collate_fn([dict(raw[0]['step']), dict(raw[1]['step'])]))
 
 
-# ---------- Cross-structure invariants ----------
-
-def test_no_bare_coord_anywhere(jaxtpc_data_root):
-    """No top-level bare 'coord', 'energy', 'segment' — all namespaced."""
-    for mods in [('step',), ('sensor',), ('hits',),
-                 ('step', 'labl'), ('sensor', 'hits'),
-                 ('hits', 'labl'),
-                 ('step', 'sensor', 'hits', 'labl')]:
-        ds = make_ds(jaxtpc_data_root, modalities=mods, label_key='pdg')
-        d = ds.get_data(0)
-        forbidden = {'coord', 'energy', 'segment', 'instance',
-                     'plane_id', 'volume_id'}
-        bare = forbidden & set(d.keys())
-        assert not bare, f"bare keys {bare} leaked in parts={mods}"
+def test_hard_example_crop_reads_a_named_label(jaxtpc_data_root):
+    from pimm_data.transform import TRANSFORMS
+    s = make_ds(jaxtpc_data_root, ('step',),
+                labels='segment_motif').get_data(0)['step']
+    crop = TRANSFORMS.build(dict(type='HardExampleCrop', point_max=20,
+                                 hard_labels=(1,), p=1.0,
+                                 segment_key='segment_motif'))
+    out = crop(dict(s))
+    assert len(out['coord']) == 20 and (out['segment_motif'] == 1).any()
 
 
-def test_bridges_present_iff_inst(jaxtpc_data_root):
-    """'bridges' top-level key present exactly when 'hits' is loaded."""
-    cases = [
-        (('step',), False),
-        (('sensor',), False),
-        (('hits',), True),
-        (('step', 'labl'), False),
-        (('sensor', 'hits'), True),
-        (('hits', 'labl'), True),
-    ]
-    for mods, expect in cases:
-        ds = make_ds(jaxtpc_data_root, modalities=mods, label_key='pdg')
-        d = ds.get_data(0)
-        has_bridges = 'bridges' in d
-        assert has_bridges == expect, \
-            f"bridges={has_bridges} for {mods}; expected {expect}"
-
-
-def test_labl_is_per_volume(jaxtpc_data_root):
-    """labl sub-dict is keyed per-volume (v0, v1, ...) with column sub-dicts."""
-    ds = make_ds(jaxtpc_data_root, modalities=('step', 'labl'),
-                 label_key='pdg')
-    d = ds.get_data(0)
-    for vk, vdata in d['labl'].items():
-        assert vk.startswith('v'), f"unexpected labl key {vk}"
-        assert isinstance(vdata, dict)
-        assert 'track_ids' in vdata
-
-
-def test_sensor_and_hits_raw_are_nested(jaxtpc_data_root):
-    """sensor['raw'] and hits['raw'] are nested by plane, not flat dotted."""
-    ds = make_ds(jaxtpc_data_root,
-                 modalities=('sensor', 'hits'),
-                 label_key='pdg')
-    d = ds.get_data(0)
-    # No flat 'sensor.volume_X_Y.wire' at top level
-    dotted = [k for k in d if k.startswith(('sensor.', 'hits.'))]
-    assert not dotted, f"dotted keys leaked: {dotted[:5]}"
-    for raw in (d['sensor']['raw'], d['hits']['raw']):
-        for plane, cols in raw.items():
-            assert isinstance(cols, dict)
-            assert 'wire' in cols and 'time' in cols
-
-
-# ---------- Enforce the README §Modality combinations matrix ----------
-#
-# Every row of the matrix is expressed as (combo, expected truth-flags). This
-# test fails if any future dataset change drifts from the documented matrix.
-
-_MATRIX = [
-    # combo,                                    step sensor hits labl bridges step_seg step_inst hits_seg
-    (('step',),                                (True, False, False, False, False, False, False, False)),
-    (('sensor',),                              (False, True, False, False, False, False, False, False)),
-    (('hits',),                                (False, False, True, False, True, False, False, False)),
-    (('step', 'sensor'),                       (True, True, False, False, False, False, False, False)),
-    (('step', 'hits'),                         (True, False, True, False, True, False, False, False)),
-    (('sensor', 'hits'),                       (False, True, True, False, True, False, False, False)),
-    (('step', 'labl'),                         (True, False, False, True, False, True, True, False)),
-    (('hits', 'labl'),                         (False, False, True, True, True, False, False, True)),
-    (('step', 'sensor', 'hits'),               (True, True, True, False, True, False, False, False)),
-    (('step', 'sensor', 'labl'),               (True, True, False, True, False, True, True, False)),
-    (('step', 'hits', 'labl'),                 (True, False, True, True, True, True, True, True)),
-    (('sensor', 'hits', 'labl'),               (False, True, True, True, True, False, False, True)),
-    (('step', 'sensor', 'hits', 'labl'),       (True, True, True, True, True, True, True, True)),
-]
-
-
-@pytest.mark.parametrize("combo,flags", _MATRIX, ids=lambda x: str(x))
-def test_combination_matrix(jaxtpc_data_root, combo, flags):
-    """Every documented combo matches live output."""
-    ds = make_ds(jaxtpc_data_root, modalities=combo, label_key='pdg')
-    d = ds.get_data(0)
-    step, sensor, hits, labl, bridges, step_seg, step_inst, hits_seg = flags
-    assert ('step' in d) == step
-    assert ('sensor' in d) == sensor
-    assert ('hits' in d) == hits
-    assert ('labl' in d) == labl
-    assert ('bridges' in d) == bridges
-    has_step_seg = 'step' in d and 'segment' in d['step']
-    has_step_inst = 'step' in d and 'instance' in d['step']
-    has_hits_seg = 'hits' in d and 'segment' in d['hits']
-    assert has_step_seg == step_seg
-    assert has_step_inst == step_inst
-    assert has_hits_seg == hits_seg
+def test_label_role_compacts_instance_rows(jaxtpc_data_root):
+    """Instance ids are particle rows per event; their ('label', …) role (the
+    dataset stamps it) makes collate compact them per event and make them
+    unique in the batch, keeping -1."""
+    import torch
+    from pimm_data import collate_fn
+    ds = make_ds(jaxtpc_data_root, ('step',), labels='instance_particle',
+                 transform=[dict(type='Collect', parts={'step': dict(
+                     keys=('coord', 'instance_particle'),
+                     roles={'instance_particle': ('label', 'p')},
+                     feat_keys=('coord',))})])
+    b = collate_fn([ds[0], ds[1]])
+    ids = b['step_instance_particle'].reshape(-1)
+    n0 = int(b['step_offset'][0])
+    k0 = len(torch.unique(ids[:n0][ids[:n0] >= 0]))
+    assert set(ids[:n0][ids[:n0] >= 0].tolist()) == set(range(k0))
+    rest = ids[n0:][ids[n0:] >= 0]
+    assert rest.min() == k0           # the second event follows the first
+    raw = torch.cat([ds[i]['step_instance_particle'] for i in range(2)])
+    assert torch.equal(ids < 0, raw.reshape(-1) < 0)
+    assert ds.get_data(0)['step']['_roles']['instance_particle'][0] == 'label'

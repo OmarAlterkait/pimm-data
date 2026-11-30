@@ -17,35 +17,12 @@ def _jds(root, modalities, **kw):
                          modalities=modalities, min_deposits=0, max_len=2, **kw)
 
 
-def test_labels_param_matches_legacy_labl_modality(jaxtpc_data_root):
-    """modalities=('step',), labels='pdg' decorates identically to the legacy
-    modalities=('step','labl'), label_key='pdg' — labl is now a label source."""
-    new = _jds(jaxtpc_data_root, ('step',), labels='pdg').get_data(0)['step']
-    old = _jds(jaxtpc_data_root, ('step', 'labl'), label_key='pdg').get_data(0)['step']
-    assert _seg_fp(new['segment']) == _seg_fp(old['segment'])
-    assert _seg_fp(new['instance']) == _seg_fp(old['instance'])
-
-
-def test_labels_requires_decoratable_modality(jaxtpc_data_root):
-    import pytest
-    with pytest.raises(ValueError, match="decoratable"):
-        _jds(jaxtpc_data_root, ('sensor',), labels='pdg')
-
-
-def test_labels_warns_on_undecorated_modality(jaxtpc_data_root):
-    """labels= + a non-decoratable modality (sensor) is legal but WARNS — the
-    silent 'sensor isn't labelled' coupling made loud."""
-    import pytest
-    with pytest.warns(UserWarning, match="not label-decoratable"):
-        _jds(jaxtpc_data_root, ('step', 'sensor'), labels='pdg')
-
-
 def test_labels_no_warn_when_all_decoratable(jaxtpc_data_root):
     """No warning when every requested modality is decoratable (step/hits)."""
     import warnings as _w
     with _w.catch_warnings():
         _w.simplefilter('error')                 # any warning -> failure
-        _jds(jaxtpc_data_root, ('step',), labels='pdg').get_data(0)
+        _jds(jaxtpc_data_root, ('step',), labels='segment_pdg').get_data(0)
 
 
 def test_lucid_labels_param_matches_legacy(lucid_data_root):
@@ -73,14 +50,14 @@ def test_namespaced_multimodality_collect(jaxtpc_data_root):
     from pimm_data import collate_fn
     ds = JAXTPCDataset(
         data_root=jaxtpc_data_root, split='', dataset_name='sim',
-        modalities=('step', 'sensor'), labels='pdg', min_deposits=0, max_len=2,
+        modalities=('step', 'sensor'), labels='segment_pdg', min_deposits=0, max_len=2,
         transform=[dict(type='Collect', parts={
-            'step':   dict(keys=('coord', 'segment'), feat_keys=('coord', 'energy')),
+            'step':   dict(keys=('coord', 'segment_pdg'), feat_keys=('coord', 'energy')),
             'sensor': dict(keys=('wire', 'time', 'value', 'plane_gid')),
         })])
     batch = collate_fn([ds[0], ds[1]])
 
-    assert {'step_coord', 'step_segment', 'step_feat', 'step_offset',
+    assert {'step_coord', 'step_segment_pdg', 'step_feat', 'step_offset',
             'sensor_wire', 'sensor_time', 'sensor_value', 'sensor_plane_gid',
             'sensor_offset', 'name', 'split', '_roles'} <= set(batch)
     assert 'sensor_coord' not in batch and 'sensor_raw' not in batch   # junk gone
@@ -104,9 +81,9 @@ def test_sensor_consumed_sparse_no_densify(jaxtpc_data_root):
     from pimm_data import collate_fn
     ds = JAXTPCDataset(
         data_root=jaxtpc_data_root, split='', dataset_name='sim',
-        modalities=('step', 'sensor'), labels='pdg', min_deposits=0, max_len=2,
+        modalities=('step', 'sensor'), labels='segment_pdg', min_deposits=0, max_len=2,
         transform=[dict(type='Collect', parts={
-            'step':   dict(keys=('coord', 'segment'), feat_keys=('coord', 'energy')),
+            'step':   dict(keys=('coord', 'segment_pdg'), feat_keys=('coord', 'energy')),
             'sensor': dict(keys=('coord',), feat_keys=('coord', 'energy')),
         })])
     batch = collate_fn([ds[0], ds[1]])

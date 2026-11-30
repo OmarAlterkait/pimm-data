@@ -13,7 +13,7 @@ directly): the detector datasets never used a generic npy loader, cache, or
 test-time augmentation path.
 
 A subclass must, in ``__init__`` (before ``super().__init__``): set
-``_modalities`` / ``_max_len`` / ``_strict_lengths`` / ``_source_data_root``,
+``_modalities`` / ``_max_len`` / ``_allow_partial`` / ``_source_data_root``,
 create the ``{step,sensor,hits,labl}_reader`` attrs (None when absent), set
 ``_canonical_reader`` (the reader whose file names label events), and call
 ``self._build_joint_index(source_label, filter_label)``. It must also define
@@ -26,8 +26,9 @@ import logging
 
 from torch.utils.data import Dataset
 
-from .transform import Compose
+from .transform import split_pipeline
 from ._joint_index import build_joint_index
+from ._provenance import collect_provenance
 
 log = logging.getLogger(__name__)
 
@@ -45,15 +46,10 @@ class ShardEventDataset(Dataset):
         super().__init__()
         self.data_root = data_root
         self.split = split
-        # map -> reduce -> map: one transform list, split at the terminal Collect.
-        # The head (... Collect) runs per-event in workers (self.transform). The
-        # tail (post-Collect: ToDevice/Densify/AddNoise/Digitize) runs per-BATCH
-        # after collate (self.batch_transform) — a trainer calls it post-collate
-        # (e.g. on_after_batch_transfer). No separate cpu/gpu transform argument;
-        # ToDevice in the tail is the device step. None when there's no tail.
-        head, tail = self._split_at_collect(transform)
-        self.transform = Compose(head)
-        self.batch_transform = Compose(tail) if tail else None
+        # one transform list, cut after the terminal Collect: the head runs
+        # per event in the workers, the tail (batch_transform) on each
+        # collated batch — EventLoader runs it
+        self.transform, self.batch_transform = split_pipeline(transform)
         self.ignore_index = ignore_index
         self.loop = loop
         # Detector datasets have no test-time-augmentation path; kept as a
@@ -64,30 +60,6 @@ class ShardEventDataset(Dataset):
             "Totally %d x %d samples in %s %s set.",
             len(self.data_list), self.loop,
             os.path.basename(self.data_root), split)
-
-    @staticmethod
-    def _split_at_collect(transform):
-        """Split the pipeline at the terminal ``Collect`` (the reduce boundary):
-        head = ``[…, Collect]`` (per-event), tail = ``[post-Collect]`` (per-batch).
-
-        Accepts ``Collect`` as a ``dict(type='Collect', …)`` or an instance. No
-        ``Collect`` (or none given) → everything is the per-event head.
-        """
-        if not transform:
-            return transform, None
-        from .transform import Collect
-        specs = list(transform)
-
-        def _is_collect(t):
-            if isinstance(t, dict):
-                return t.get('type') == 'Collect'
-            return isinstance(t, Collect)
-
-        idxs = [i for i, t in enumerate(specs) if _is_collect(t)]
-        if not idxs:
-            return specs, None
-        cut = idxs[-1] + 1               # terminal Collect ends the per-event head
-        return specs[:cut], specs[cut:]
 
     # -- Dataset surface ---------------------------------------------------
 
@@ -138,8 +110,11 @@ class ShardEventDataset(Dataset):
             tried = []
             for m in modalities:
                 root = self._modality_root(m)
+                # Relative to the root, not the basename, so a nested pattern
+                # ('j*/*': doraemon's per-1000-job buckets of task dirs)
+                # names runs uniquely. One level deep, the two agree.
                 expanded = sorted(
-                    os.path.basename(p.rstrip(os.sep))
+                    os.path.relpath(p.rstrip(os.sep), root)
                     for p in glob.glob(os.path.join(root, runs))
                     if os.path.isdir(p))
                 if expanded:
@@ -153,11 +128,17 @@ class ShardEventDataset(Dataset):
             raise ValueError("runs= must name at least one run")
         return runs
 
+    #: Readers a dataset opens beyond its modalities (JAXTPC's ``labl``, read
+    #: when labels are asked for), aligned by the joint index like the rest.
+    EXTRA_READERS = ()
+
     def _readers_named(self):
-        """``(modality, reader)`` for each loaded modality, in
-        ``VALID_MODALITIES`` order (the order the joint index expects)."""
-        return [(m, getattr(self, f'{m}_reader'))
-                for m in self.VALID_MODALITIES
+        """``(name, reader)`` for every open ``<name>_reader``: each of
+        ``VALID_MODALITIES`` (a subclass's own included), then
+        ``EXTRA_READERS``. The joint index aligns all of them."""
+        names = dict.fromkeys(tuple(self.VALID_MODALITIES)
+                              + tuple(self.EXTRA_READERS))
+        return [(m, getattr(self, f'{m}_reader')) for m in names
                 if getattr(self, f'{m}_reader', None) is not None]
 
     def _build_joint_index(self, source_label, filter_label=''):
@@ -165,8 +146,11 @@ class ShardEventDataset(Dataset):
         reader so a global idx maps to the SAME physics event in all
         modalities (Phase A / D42 — see :mod:`pimm_data._joint_index`)."""
         self._n_events = build_joint_index(
-            self._readers_named(), strict_lengths=self._strict_lengths,
+            self._readers_named(), allow_partial=self._allow_partial,
             source_label=source_label, filter_label=filter_label)
+        #: what wrote each modality (see pimm_data._provenance)
+        self.provenance = collect_provenance(self._readers_named(),
+                                             source_label)
 
     def get_data_list(self):
         """Event ids for this split.
@@ -208,7 +192,9 @@ class ShardEventDataset(Dataset):
     def event_identity(self, idx):
         """Stable identity tuple for event ``idx``, for hash-based splitting.
 
-        Default: ``(config_id, file_index, physical_event_id)`` from the
+        ``(config_id, event_id)`` when the shard carries a campaign-unique
+        ``event_id`` (JAXTPC format 2), so the split survives re-sharding.
+        Otherwise ``(config_id, file_index, physical_event_id)`` from the
         canonical reader, matching :class:`~pimm_data.multimodal.MultiModalEventDataset`.
         The physical id comes from ``locate``, so it is the event's own id rather
         than its position in the joint index.
@@ -217,7 +203,14 @@ class ShardEventDataset(Dataset):
         does: its ``/ident`` triple names the SIMULATION event, so its split also
         survives a corpus rebuild with a different basis or noise model.
         """
-        file_idx, event_num = self._canonical_reader.locate(idx)
+        reader = self._canonical_reader
+        event_id = (reader.event_id_of(idx)
+                    if hasattr(reader, 'event_id_of') else None)
+        if event_id is not None:
+            # Campaign-unique id (JAXTPC format 2 / dprod): independent of
+            # which file, or where in it, the event landed.
+            return (getattr(self, '_config_id', 0), event_id)
+        file_idx, event_num = reader.locate(idx)
         return (getattr(self, '_config_id', 0), file_idx, event_num)
 
     def _holdout_ids(self, n, holdout, role):
@@ -258,11 +251,9 @@ class ShardEventDataset(Dataset):
         return f"{prefix}{fname}_evt{event_num:03d}"
 
     def __del__(self):
-        for m in self.VALID_MODALITIES:
-            reader = getattr(self, f'{m}_reader', None)
-            if reader is not None:
-                try:
-                    reader.close()
-                except Exception:
-                    pass
+        for _, reader in self._readers_named():
+            try:
+                reader.close()
+            except Exception:
+                pass
 

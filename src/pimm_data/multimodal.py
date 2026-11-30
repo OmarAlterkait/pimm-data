@@ -32,7 +32,7 @@ import numpy as np
 from torch.utils.data import Dataset
 
 from .builder import DATASETS, build_dataset
-from .transform import Compose
+from .transform import split_pipeline
 from ._shard_meta import read_shard_meta
 
 log = logging.getLogger(__name__)
@@ -126,7 +126,8 @@ class MultiModalEventDataset(Dataset):
         self._max_events_per_source = int(max_events_per_source)
         self._min_points = int(min_points)
         self._mixture = mixture or {}
-        self.transform = Compose(transform)
+        # the same split as every dataset (see ShardEventDataset)
+        self.transform, self.batch_transform = split_pipeline(transform)
         self.loop = int(loop)
         self.ignore_index = ignore_index
         self.test_mode = False

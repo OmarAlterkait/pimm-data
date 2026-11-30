@@ -76,8 +76,8 @@ def split_event(batch, i):
             lo, hi = span.get(key[:-len('_offset')], (0, 0))
             out[key] = batch[key].new_tensor([hi - lo])     # single-event offset (1,)
             continue
-        if kind == 'instance':                              # slice by its own row-space
-            lo, hi = sub_span.get(spec[1], (0, 0))
+        if _roles.row_space(spec) is not None:              # slice by its own row-space
+            lo, hi = sub_span.get(_roles.row_space(spec), (0, 0))
             out[key] = batch[key][lo:hi]
             continue
         if kind == 'edge':
@@ -97,6 +97,12 @@ def split_event(batch, i):
                 e[0] -= slo
                 e[1] -= dlo
                 out[key] = e
+            continue
+        if kind == 'ref':                                   # own rows, rebased target
+            lo, hi = span[_roles.part_of(key, parts)]
+            tlo = span[spec[1]][0]
+            v = batch[key][lo:hi]
+            out[key] = torch.where(v >= 0, v - tlo, v)
             continue
         if kind == _roles.EVENT or _roles.part_of(key, parts) is None:
             out[key] = batch[key][i]                        # stacked (B,…) or list -> event i

@@ -26,6 +26,10 @@ import torch
 from pimm_data import JAXTPCDataset, collate_fn
 
 # --- frozen fingerprints (captured from current behavior, synthetic seed=0) ---
+# Labels re-captured when they became pysupera's named labels (low-energy
+# scatters are stuff: no particle instance), and again when they followed
+# pysupera's convention exactly (its group owners and hit_labels; class from
+# the instance, le for an LE fragment).
 # value = (shape, dtype, sha1(bytes)[:16]) for arrays; repr(...) for metadata.
 C1_BATCH = {
     'coord': ((240, 3), 'float32', 'ec942392e142f1f7'),
@@ -39,13 +43,13 @@ C2_BATCH = {
     'feat':  ((240, 4), 'float32', '8194f574fbe936da'),
     'name':  "['sim_step_0000.h5_evt000', 'sim_step_0000.h5_evt001']",
     'offset': ((2,), 'int64', '2bf2fc17c20c1d7d'),
-    'segment': ((240,), 'int32', 'd7b8e4c2fcd7506c'),
+    'segment_pdg': ((240, 1), 'int32', '7422220c1bc87329'),
     'split': "['', '']",
 }
-STEP_SEG = ((120,), 'int32', '13e0b23826ddf03e')
-STEP_INST = ((120,), 'int32', 'bbc81806166df68d')
-HITS_SEG = ((240,), 'int32', 'd359c48d76290f76')
-HITS_INST = ((240,), 'int32', '1e38e79c346f5729')
+STEP_SEG = ((120, 1), 'int32', '3479f3d912448eac')
+STEP_INST = ((120, 1), 'int32', '8bbd4f196b6a4c62')
+HITS_SEG = ((240, 1), 'int32', '0b7455135d79ae4a')
+HITS_INST = ((240, 1), 'int32', '3b032b9590abe675')
 
 
 def _fp(x):
@@ -65,7 +69,7 @@ def _fps(d):
 
 def _ds(root, modalities, transform=None, **kw):
     return JAXTPCDataset(data_root=root, split='', dataset_name='sim',
-                         modalities=modalities, label_key='pdg', min_deposits=0,
+                         modalities=modalities, min_deposits=0,
                          max_len=2, transform=transform, **kw)
 
 
@@ -93,22 +97,24 @@ def test_pf1_c1_step_ssl_batch(jaxtpc_data_root, jaxtpc_is_synthetic):
 
 
 def test_pf1_c2_step_seg_batch(jaxtpc_data_root, jaxtpc_is_synthetic):
-    ds = _ds(jaxtpc_data_root, ('step', 'labl'),
+    ds = _ds(jaxtpc_data_root, ('step',), labels='segment_pdg',
              transform=[dict(type='Collect', part='step',
-                             keys=('coord', 'segment'),
+                             keys=('coord', 'segment_pdg'),
                              feat_keys=('coord', 'energy'))])
     batch = collate_fn([ds[0], ds[1]])
     _assert(_fps(batch), C2_BATCH, jaxtpc_is_synthetic)
 
 
 def test_pf1_label_decoration_parity(jaxtpc_data_root, jaxtpc_is_synthetic):
-    step = _ds(jaxtpc_data_root, ('step', 'labl')).get_data(0)['step']
-    hits = _ds(jaxtpc_data_root, ('hits', 'labl')).get_data(0)['hits']
+    lab = ('segment_pdg', 'instance_particle')
+    step = _ds(jaxtpc_data_root, ('step',), labels=lab).get_data(0)['step']
+    hits = _ds(jaxtpc_data_root, ('hits',), labels=lab).get_data(0)['hits']
     if jaxtpc_is_synthetic:
-        assert _fp(step['segment']) == STEP_SEG
-        assert _fp(step['instance']) == STEP_INST
-        assert _fp(hits['segment']) == HITS_SEG
-        assert _fp(hits['instance']) == HITS_INST
+        assert _fp(step['segment_pdg']) == STEP_SEG
+        assert _fp(step['instance_particle']) == STEP_INST
+        assert _fp(hits['segment_pdg']) == HITS_SEG
+        assert _fp(hits['instance_particle']) == HITS_INST
     else:
-        assert _structural(_fp(step['segment'])) == _structural(STEP_SEG)
-        assert _structural(_fp(hits['instance'])) == _structural(HITS_INST)
+        assert _structural(_fp(step['segment_pdg'])) == _structural(STEP_SEG)
+        assert _structural(_fp(hits['instance_particle'])) == \
+            _structural(HITS_INST)

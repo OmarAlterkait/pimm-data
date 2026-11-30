@@ -6,10 +6,10 @@ in step data when no labl file is available (fallback path).
 
 ``RemapSegment``: maps the values in ``data_dict['segment']`` through a
 user-provided ``{old_value: new_value}`` dict, with a default for
-unmapped values. Typical use: after loading with ``label_key='pdg'``
+unmapped values. Typical use: after loading with ``labels='pdg'``
 (so ``segment`` holds raw PDG codes), remap to a task-specific set of
 class indices before loss. Works for any int-valued segment column
-(pdg, interaction, cluster) — not PDG-specific.
+— not PDG-specific. (``labels='motif'`` / ``'pid'`` need no remap.)
 
 ``Densify`` / ``AddNoise`` / ``Digitize``: the dense sensor-modality chain. The
 full forward path mirrors production ``make_noisy``::
@@ -26,6 +26,7 @@ All three operate on the ``sensor`` sub-dict — wrap them in
 
 import copy
 import hashlib
+import random
 
 import numpy as np
 import torch
@@ -63,7 +64,8 @@ class Apply:
 
     (Scope of "shared" = the global draws — a fixed, size-independent count
     (angle/flip/scale); per-point transforms like jitter have no well-defined
-    cross-part "same". The inner transforms must use the global ``np.random``.)
+    cross-part "same". The inner transforms must use the global ``np.random`` /
+    ``random``; both are replayed.)
     """
 
     def __init__(self, on, transforms=None, required=False):
@@ -84,10 +86,14 @@ class Apply:
             return data_dict
         # multi-part is IMPLICITLY shared: replay the same RNG draw per part so
         # geometric decisions co-register. Single part -> no state juggling.
-        state = np.random.get_state() if len(present) > 1 else None
+        # Both generators: the augmentations draw their decisions from
+        # python's `random` (apply or not) and their values from numpy.
+        state = ((np.random.get_state(), random.getstate())
+                 if len(present) > 1 else None)
         for m in present:
             if state is not None:
-                np.random.set_state(state)
+                np.random.set_state(state[0])
+                random.setstate(state[1])
             data_dict[m] = self.inner(data_dict[m])
         return data_dict
 
@@ -350,12 +356,11 @@ class PDGToSemantic:
 class RemapSegment:
     """Remap integer values in a segment-like field through a lookup dict.
 
-    Motivating case: production labl files store raw PDG codes in the
-    ``pdg`` column. A downstream task wants 5-class indices. Configure
-    ``JAXTPCDataset`` with ``label_key='pdg'`` (so ``segment`` contains
-    raw PDG codes per deposit), then add::
+    Motivating case: a class set built from PDG codes. Configure
+    ``JAXTPCDataset`` with ``labels=('segment_pdg',)`` (the instance's raw
+    PDG code per point), then add::
 
-        dict(type="RemapSegment", scheme="motif_5cls")
+        dict(type="RemapSegment", key="segment_pdg", scheme="motif_5cls")
 
     or with an explicit map::
 
@@ -549,7 +554,7 @@ class Densify:
         Sub-dict key to write. Default ``'dense'``.
     """
 
-    scope = 'sample'  # per-event independent; placeable pre- OR post-collate
+    scope = 'any'  # a per-event sub-dict or a collated batch (dispatches)
 
     def __init__(self, geom=None, *, modality=None, fill=0.0, dtype='float32',
                  on_pixel='raise', require_shape=True, dense_key='dense',
@@ -572,8 +577,7 @@ class Densify:
     def __call__(self, data):
         # DISPATCH: a post-collate collated batch carries the flat
         # ``<mod>_offset`` key (added by Collect/collate); a per-event sensor
-        # sub-dict never does. Same op (scatter COO -> grid), scope='sample'
-        # either way; place it after ToDevice for the on-GPU path.
+        # sub-dict never does. Same op (scatter COO -> grid), scope='any'; place it after ToDevice for the on-GPU path.
         pfx = f'{self.modality}_' if self.modality is not None else ''
         if (pfx + self.offset_key) in data:
             return self._densify_batch(data)

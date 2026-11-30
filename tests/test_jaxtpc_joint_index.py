@@ -29,7 +29,7 @@ from pimm_data.readers.jaxtpc_sensor import JAXTPCSensorReader
 
 from _joint_index_helpers import readers as _readers, assert_aligned as _assert_aligned
 
-_ALL = ('step', 'sensor', 'hits', 'labl')
+_ALL = ('step', 'sensor', 'hits')
 
 
 # ---------------------------------------------------------------------------
@@ -38,7 +38,7 @@ _ALL = ('step', 'sensor', 'hits', 'labl')
 
 def test_no_gap_all_modalities_aligned(tmp_path):
     root = make_jaxtpc_sample(str(tmp_path), n_events=3)
-    ds = JAXTPCDataset(data_root=root, split='', modalities=_ALL)
+    ds = JAXTPCDataset(data_root=root, split='', modalities=_ALL, labels='segment_motif')
     assert len(ds) == 3
     _assert_aligned(ds)
     # get_data must succeed and stay FK-consistent for every idx.
@@ -51,13 +51,14 @@ def test_no_gap_all_modalities_aligned(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_gap_in_one_modality_realigns(tmp_path):
-    """event_001 missing from sensor only → joint excludes it everywhere."""
+    """entry_000001 missing from sensor only → joint excludes it everywhere."""
     root = make_jaxtpc_sample(str(tmp_path), n_events=3)
     with h5py.File(os.path.join(root, 'sensor', 'sim_sensor_0000.h5'), 'r+') as f:
-        del f['event_001']                       # present in step/hits/labl
+        del f['entry_000001']                       # present in step/hits/labl
 
-    ds = JAXTPCDataset(data_root=root, split='', modalities=_ALL)
-    # Joint = intersection = {0, 2}; event_001 dropped from EVERY modality.
+    ds = JAXTPCDataset(data_root=root, split='', modalities=_ALL,
+                       labels='segment_motif', allow_partial=True)
+    # Joint = intersection = {0, 2}; entry_000001 dropped from EVERY modality.
     assert len(ds) == 2
     for r in _readers(ds):
         assert r.indices[0].tolist() == [0, 2]
@@ -74,7 +75,7 @@ def test_raw_readers_desync_without_joint_index(tmp_path):
     """
     root = make_jaxtpc_sample(str(tmp_path), n_events=3)
     with h5py.File(os.path.join(root, 'sensor', 'sim_sensor_0000.h5'), 'r+') as f:
-        del f['event_001']
+        del f['entry_000001']
 
     step = JAXTPCStepReader(data_root=os.path.join(root, 'step'), split='',
                             dataset_name='sim')
@@ -95,14 +96,14 @@ def test_raw_readers_desync_without_joint_index(tmp_path):
 def test_min_deposits_desync_realigns(tmp_path):
     """min_deposits drops a low-deposit step event; joint drops it everywhere."""
     root = make_jaxtpc_sample(str(tmp_path), n_events=3, n_volumes=2)
-    # Zero event_001's deposits in step so min_deposits filters it from step
-    # only (sensor/hits/labl still hold event_001).
+    # Zero entry_000001's deposits in step so min_deposits filters it from step
+    # only (sensor/hits/labl still hold entry_000001).
     with h5py.File(os.path.join(root, 'step', 'sim_step_0000.h5'), 'r+') as f:
-        evt = f['event_001']
+        evt = f['entry_000001']
         for vk in [k for k in evt if k.startswith('volume_')]:
             evt[vk].attrs['n_actual'] = 0
 
-    ds = JAXTPCDataset(data_root=root, split='', modalities=_ALL,
+    ds = JAXTPCDataset(data_root=root, split='', modalities=_ALL, labels='segment_motif',
                        min_deposits=1)
     assert len(ds) == 2
     for r in _readers(ds):
@@ -119,7 +120,7 @@ def test_min_deposits_desync_realigns(tmp_path):
 def test_min_deposits_without_step_raises(tmp_path):
     root = make_jaxtpc_sample(str(tmp_path), n_events=2)
     with pytest.raises(ValueError, match="min_deposits"):
-        JAXTPCDataset(data_root=root, split='', modalities=('hits', 'labl'),
+        JAXTPCDataset(data_root=root, split='', modalities=('hits',), labels='segment_motif',
                       min_deposits=5)
 
 
@@ -131,10 +132,10 @@ def test_min_deposits_is_volume_aware(tmp_path):
     """
     root = make_jaxtpc_sample(str(tmp_path), n_events=2, n_volumes=2)
     with h5py.File(os.path.join(root, 'step', 'sim_step_0000.h5'), 'r+') as f:
-        f['event_000']['volume_0'].attrs['n_actual'] = 0   # vol 0 empty here
+        f['entry_000000']['volume_0'].attrs['n_actual'] = 0   # vol 0 empty here
 
     step_dir = os.path.join(root, 'step')
-    # Volume-aware: counting only volume 0 excludes event_000.
+    # Volume-aware: counting only volume 0 excludes entry_000000.
     r_v0 = JAXTPCStepReader(data_root=step_dir, split='', dataset_name='sim',
                             min_deposits=1, volume=0)
     assert r_v0.indices[0].tolist() == [1]
@@ -145,16 +146,115 @@ def test_min_deposits_is_volume_aware(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# A4 — strict_lengths turns the alignment warning into an error.
+# Missing or partial data raises unless allow_partial; a filter is no gap.
 # ---------------------------------------------------------------------------
 
-def test_strict_lengths_raises_on_cross_modality_drop(tmp_path):
+def test_partial_data_raises_unless_allowed(tmp_path):
     root = make_jaxtpc_sample(str(tmp_path), n_events=3)
     with h5py.File(os.path.join(root, 'sensor', 'sim_sensor_0000.h5'), 'r+') as f:
-        del f['event_001']
-    with pytest.raises(ValueError):
+        del f['entry_000001']
+    with pytest.raises(ValueError, match='allow_partial'):
         JAXTPCDataset(data_root=root, split='', modalities=_ALL,
-                      strict_lengths=True)
-    # Default (non-strict) just warns and proceeds.
-    ds = JAXTPCDataset(data_root=root, split='', modalities=_ALL)
+                      labels='segment_motif')
+    ds = JAXTPCDataset(data_root=root, split='', modalities=_ALL,
+                       labels='segment_motif', allow_partial=True)
     assert len(ds) == 2
+
+
+def test_unreadable_shard_raises_unless_allowed(tmp_path):
+    root = make_jaxtpc_sample(str(tmp_path), n_events=3, n_files=2)
+    victim = os.path.join(root, 'hits', 'sim_hits_0001.h5')
+    os.remove(victim)
+    os.symlink(os.path.join(root, 'hits', 'vanished.h5'), victim)
+    with pytest.raises(ValueError, match='do not open'):
+        JAXTPCDataset(data_root=root, split='', modalities=('hits',))
+    assert len(JAXTPCDataset(data_root=root, split='', modalities=('hits',),
+                             allow_partial=True)) == 3
+
+
+def test_mismatched_event_ids_always_raise(tmp_path):
+    root = make_jaxtpc_sample(str(tmp_path), n_events=3)
+    with h5py.File(os.path.join(root, 'hits', 'sim_hits_0000.h5'), 'r+') as f:
+        f['entry_000002'].attrs['event_id'] = 99
+        f['dprod/events/event_id'][2] = 99
+    for partial in (False, True):
+        with pytest.raises(ValueError, match='event_id'):
+            JAXTPCDataset(data_root=root, split='',
+                          modalities=('step', 'hits'), allow_partial=partial)
+
+
+def test_readers_in_their_own_id_space_are_checked(tmp_path, monkeypatch):
+    """A reader that numbers events itself (helix's coeff/cells: identity
+    hashes) is compared on its own ids, and modalities that hold none of
+    the same events raise, partial or not."""
+    from pimm_data.readers.jaxtpc_hits import JAXTPCHitsReader
+    root = make_jaxtpc_sample(str(tmp_path), n_events=3)
+    base = JAXTPCHitsReader._index_for_shard
+    monkeypatch.setattr(JAXTPCHitsReader, '_index_for_shard',
+                        lambda self, p: base(self, p) + 1000)
+    with pytest.raises(ValueError, match='allow_partial'):
+        JAXTPCDataset(data_root=root, split='', modalities=('step', 'hits'))
+    with pytest.raises(ValueError, match='no event is present'):
+        JAXTPCDataset(data_root=root, split='', modalities=('step', 'hits'),
+                      allow_partial=True)
+
+
+def test_subclass_readers_are_aligned(tmp_path):
+    """A dataset with its own modalities (helix's coeff datasets) gets its
+    readers into the joint index: they come from VALID_MODALITIES, not a
+    fixed list of JAXTPC names."""
+    from pimm_data._dataset_base import ShardEventDataset
+
+    root = make_jaxtpc_sample(str(tmp_path), n_events=3)
+
+    class Coeff(ShardEventDataset):
+        VALID_MODALITIES = ('coeff',)
+
+        def __init__(self):
+            self._allow_partial = False
+            self.coeff_reader = JAXTPCStepReader(
+                data_root=os.path.join(root, 'step'), split='',
+                dataset_name='sim')
+            self._canonical_reader = self.coeff_reader
+            self._build_joint_index(source_label='Coeff')
+            super().__init__(split='', data_root=root)
+
+        def get_data(self, idx):
+            return self.coeff_reader.read_event(self.data_list[idx])
+
+    ds = Coeff()
+    assert [n for n, _ in ds._readers_named()] == ['coeff']
+    assert len(ds) == 3
+    # the base reader's shard-meta cache is under its own name
+    r = ds.coeff_reader
+    r._meta_by_path = {'subclass': 'state'}
+    r.h5py_worker_init()
+    r._locate_event(0)
+    assert r._meta_by_path == {'subclass': 'state'}
+
+
+# ---------------------------------------------------------------------------
+# Provenance: what wrote each modality; one production per dataset.
+# ---------------------------------------------------------------------------
+
+def test_provenance_is_exposed_and_one_production(tmp_path):
+    root = make_jaxtpc_sample(str(tmp_path), n_events=2)
+    ds = JAXTPCDataset(data_root=root, split='', modalities=_ALL,
+                       labels='segment_motif')
+    assert set(ds.provenance) == {'step', 'sensor', 'hits', 'labl'}
+    assert ds.provenance['labl']['labl_format'] == 'supera-labl/1'
+    assert 'git_commit' in ds.provenance['sensor']
+    with h5py.File(os.path.join(root, 'hits', 'sim_hits_0000.h5'), 'r+') as f:
+        f['config'].attrs['production_version'] = 'another_campaign'
+    with pytest.raises(ValueError, match='more than one production'):
+        JAXTPCDataset(data_root=root, split='', modalities=_ALL,
+                      labels='segment_motif')
+
+
+def test_unknown_labl_format_is_refused(tmp_path):
+    root = make_jaxtpc_sample(str(tmp_path), n_events=2)
+    with h5py.File(os.path.join(root, 'labl', 'sim_labl_0000.h5'), 'r+') as f:
+        f['config'].attrs['labl_format'] = 'supera-labl/2'
+    with pytest.raises(ValueError, match='labl_format'):
+        JAXTPCDataset(data_root=root, split='', modalities=('step',),
+                      labels='segment_motif')

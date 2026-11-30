@@ -40,7 +40,7 @@ readers/ (HDF5 → flat dict)  →  jaxtpc.py / lucid.py (flat → nested)  → 
    subclass `ShardEventDataset` (`_dataset_base.py`). They
    wire together per-modality readers, join `labl` dimension tables onto
    `step`/`hits` point clouds, and emit a **nested** dict keyed by modality
-   (`{'step': {...}, 'hits': {...}, 'labl': {...}, 'bridges': {...}}`).
+   (`{'step': {...}, 'hits': {...}, 'group': {...}, ...}`).
    `get_data(idx)` returns raw numpy; `__getitem__` runs the transform
    pipeline. `OpticalDataset` is single-modality (`sensor`) PMT light: each
    `sensor` row is a waveform **chunk**; the raw samples are a packed **second
@@ -68,7 +68,7 @@ both decorating it and importing the module from `__init__.py`.
 
 ### Nested-dict output and `Apply` / `Collect`
 
-Datasets emit `{'step': {...}, 'sensor': {...}, 'hits': {...}, 'labl': {...}}`.
+Datasets emit `{'step': {...}, 'sensor': {...}, 'hits': {...}, ...}`.
 There is **no bare `coord` at the top level**. Transforms that hardcode
 `'coord'`/`'segment'` must be scoped to a part with `Apply(on=…)` (a tuple
 `on=` shares one RNG draw across parts). `Apply` is the only spelling —
@@ -96,18 +96,24 @@ READ). The old `stream=` is gone.
 ### Dense path (post-collate tail, map → reduce → map)
 
 A single `transform` list is **split at the terminal `Collect`** by
-`ShardEventDataset._split_at_collect`: the head (`…, Collect`) is
-`dataset.transform` (runs per-event in DataLoader workers, sparse — only
-sparse crosses PCIe); the tail (everything after `Collect`) is
-`dataset.batch_transform`, which a trainer runs **per-batch after collate**
-(e.g. Lightning `on_after_batch_transfer`). `ToDevice(device=…)` opens the
-tail (the device step); then `Densify` (a single dispatching torch
-transform — the `Batch*` variants were deleted) builds the per-plane grids
-**on-device**. It takes `geom=` (a config-derived plane registry via
+`transform.split_pipeline` (every dataset, PILArNet and the multi-source
+wrapper included): the head (`…, Collect`) is `dataset.transform` (runs
+per-event in DataLoader workers, sparse — only sparse crosses PCIe); the tail
+(everything after `Collect`) is `dataset.batch_transform`, run **per batch
+after collate in the main process** by `loader.EventLoader` (a DataLoader
+that applies it and stamps `_epoch`/`_rank`; Lightning:
+`BatchTransformMixin`). A loop over a bare DataLoader skips the tail, so
+consumers build `EventLoader`. Each transform has a `scope`: `'sample'`
+(default, one event), `'batch'` (`Mix3D`, `ToDevice`), `'any'` (`Densify`,
+helix's `AddNoise`/`Digitize`, which dispatch); `Compose(stage=)` refuses an
+entry on the wrong side of `Collect` when the dataset is built. `Mix3D` is a
+tail entry (train pipeline, before `ToDevice`), not a collate argument.
+`ToDevice(device=…)` is the device step; then `Densify` builds the per-plane
+grids **on-device**. It takes `geom=` (a config-derived plane registry via
 `geometry.load_plane_registry`, since real shards lack `n_wires` attrs) and
-`modality='sensor'`, runs `scope='sample'`, and dispatches numpy (per-event
-sub-dict) vs torch (collated batch) on whether `<part>_offset` is present.
-Recipe: `configs/jaxtpc/sensor_dense_gpu.py`.
+`modality='sensor'`, and dispatches numpy (per-event sub-dict) vs torch
+(collated batch) on whether `<part>_offset` is present.
+Example: `tests/test_loader.py::test_loader_applies_the_tail`; helix builds its GPU tail with `helix.data.transforms.build_sensor_gpu_stages`.
 
 **GOING TO DENSE STAYS HERE; THE FORWARD MODEL LEFT.** `AddNoise`, `Digitize`,
 `noise.py`, `noise_jax.py` and the coherent-noise oracle are helix's now
@@ -127,15 +133,31 @@ a working verifier.
 | `hits`   | Per-particle decomposition of `sensor` (instance-resolved) |
 | `labl`   | Dimension tables (PDG, interaction, ancestry) |
 
-`labl` has no point cloud — it joins onto `step`/`hits` to populate per-
-point `segment` and `instance` columns. `('labl',)` alone and
-`('sensor', 'labl')` are rejected (no instance separation to join against).
+JAXTPC: modalities are `step`/`sensor`/`hits`. Whenever hits is loaded or
+`labels=` is set there is a `group` part (event-wide JAXTPC groups),
+referenced by `step.group` / `hits.group` (`('ref','group')`) plus `step.qs` —
+the step <-> hits correspondence, labels or not. `labels=` reads the `labl`
+file (pysupera's labels, written by `supera_labl.py`) into `track`,
+`particle`, `interaction` parts and writes the named per-point labels asked
+for on step/hits (PILArNet names: `segment_motif|pid|pdg`,
+`instance_fragment|particle|interaction`, `is_primary`, `momentum`,
+`vertex`, or `'all'`); `Collect` picks the target. Low-energy scatters are
+stuff by default (`le_is_stuff`). See docs/LABELS.md. LUCiD keeps `labl` as a modality that joins onto
+`step`/`hits`; `('labl',)` and `('sensor', 'labl')` are rejected there.
 
-JAXTPC's FK chain (per volume, suffix `_v{N}`):
-`step deposit → deposit_to_track → labl.track_ids → track_{label_key}`,
-and `hits group → group_to_track → labl.track_ids → track_{label_key}`.
-JAXTPC also returns a top-level `bridges` sub-dict containing
-`group_to_track_v{N}`, `deposit_to_group_v{N}`, `qs_fractions_v{N}`.
+### Missing data and provenance
+
+The joint index (`_joint_index.py`) pairs shards across modalities by
+`(run, trailing filename token)` and **raises by default** on missing or
+partial data: a shard absent from a modality, a shard that does not open, an
+event present in some modalities and not others, or tags that do not
+identify shards. `allow_partial=True` (a corpus mid-build) warns and aligns
+on the intersection instead. Event filters (`min_deposits`/`min_segments`)
+are not gaps: presence is compared before filtering (`reader.present`).
+Different `event_id`s for one event always raise. `dataset.provenance`
+(`_provenance.py`) reports what wrote each modality (JAXTPC git commit,
+`labl_format`, pysupera commit and input hashes); data from more than one
+`production_version` raises. The labl reader reads only `supera-labl/1`.
 
 ### Detector-specific quirks
 
@@ -143,10 +165,9 @@ JAXTPC also returns a top-level `bridges` sub-dict containing
   sensor/hits HDF5. Coord dimensionality and the per-volume plane filter
   (`volume=N`) depend on it — see `jaxtpc.py:_coord_keys` and the post-
   detection plane-filter block in `__init__`.
-- **`label_key`** (JAXTPC) selects which `labl` column becomes `segment`:
-  `'pdg'` (default), `'cluster'`, `'interaction'`, `'ancestor'`. Raw values
-  flow through — use `RemapSegment(scheme='motif_5cls')` to convert to
-  dense class indices.
+- **`labels`** (JAXTPC) names per-point labels; there is no bare
+  `segment`/`instance`. A transform that reads the bare key (`RemapSegment`
+  takes `key=`) gets it from `Copy(keys_dict=...)`.
 - **LUCiD** requires `format_version >= 3` shards. `instance` is
   `particle_idx`; `segment` is `labl.particle.category`.
 - **Optical** (`optical.py`, `readers/optical_sensor.py`) reads goop PMT-light
@@ -174,13 +195,14 @@ JAXTPC also returns a top-level `bridges` sub-dict containing
 
 `tests/conftest.py` provides session-scoped fixtures
 (`jaxtpc_data_root`, `lucid_data_root`, `jaxtpc_pixel_data_root`) that
-build synthetic v3 datasets via `pimm_data.testing` unless the matching
+build synthetic format-2 datasets via `pimm_data.testing` unless the matching
 `*_DATA_ROOT` env var points at real shards. Tests that only make sense
 on production data should use `@pytest.mark.real_data_only` — they
 auto-skip when both env vars are unset (collection-time skip, see
 `pytest_collection_modifyitems`).
 
 `pimm_data.testing` regenerates a minimal but cross-modality-consistent
-v3 fixture from pure numpy + h5py. Cross-modality invariants (e.g.
-`labl.deposit_to_track[i] == hits.group_to_track[hits.deposit_to_group[i]]`)
+format-2 fixture from pure numpy + h5py. Cross-modality invariants (e.g.
+`hits.deposit_to_group` indexes `hits.group_to_track`; JAXTPC `labl` is made by
+running `supera_labl.write_labl` on a synthetic pysupera file)
 are encoded there; preserve them when changing reader behaviour.

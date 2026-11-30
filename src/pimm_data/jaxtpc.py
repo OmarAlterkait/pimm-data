@@ -6,10 +6,14 @@ Loads from co-indexed HDF5 files produced by JAXTPC's production pipeline:
 * ``step/`` — 3D truth deposits
 * ``sensor/`` — raw sparse wire / pixel readout
 * ``hits/`` — per-instance sensor decomposition
-* ``labl/`` — track_id → label lookup tables
+* ``labl/`` — pysupera's labels (``docs/LABELS.md``), read when ``labels=``
+  is set
 
-Modality strings: ``'step'``, ``'sensor'``, ``'hits'``, ``'labl'``. See
-README §Modality combinations for the combination matrix.
+or, production v1 (``docs/PRODUCTION_V1.md``), edep-sim's step file (shared
+by the readouts), the readout's ``step_deposit``, ``sensor`` and ``hits``,
+and pysupera's label file (``files=``, see :func:`production_files`).
+
+Modalities: ``'step'``, ``'sensor'``, ``'hits'``.
 
 Returns a **nested** dict: each loaded modality owns a sub-dict with clean
 unprefixed keys::
@@ -19,14 +23,13 @@ unprefixed keys::
       'sensor': {'coord': (M,D), 'energy': (M,1), 'plane_id': ...,
                  'readout_type': 'wire'|'pixel',
                  'raw': {plane_label: {'wire'|'py'+'pz', 'time', 'value'}}},
-      'hits':   {'coord': (E,D), 'energy': (E,1), 'instance': ..., ...,
-                 'readout_type': 'wire'|'pixel',
-                 'raw': {plane_label: {'wire'|'py'+'pz', 'time',
-                                       'group_id', 'charge'}}},
-      'labl':   {'v0': {'track_ids': (T,), 'track_pdg': (T,),
-                        'deposit_to_track': (N_v,), ...}, 'v1': {...}},
-      'bridges':{'group_to_track_v0': (G,), 'deposit_to_group_v0': (N_v,),
-                 'qs_fractions_v0': ..., ...},
+      'hits':   {'coord': (E,D), 'energy': (E,1), 'plane_id': (E,1),
+                 'group': (E,)          # volume-numbered hits, or plane-local + labl
+                 | 'plane_group': (E,), # plane-local hits without labl (no ref)
+                 'readout_type': 'wire'|'pixel'},
+      'group':  {'volume': (G,), ...},  # step or hits groups, or labels
+      # labels= only (docs/LABELS.md):
+      'track': {...}, 'particle': {...}, 'interaction': {...},
       'name': str, 'split': str,
     }
 
@@ -38,19 +41,18 @@ Registered in :data:`pimm_data.DATASETS` for config-driven construction
 via ``dict(type="JAXTPCDataset", ...)``.
 """
 
-import re
 import logging
-import warnings
 
 import numpy as np
 
 from .builder import DATASETS
 from ._dataset_base import ShardEventDataset
-from ._label_decorate import gather_with_fill
+from . import _keypoints, _resolve
 from .readers.jaxtpc_step import JAXTPCStepReader
 from .readers.jaxtpc_sensor import JAXTPCSensorReader
 from .readers.jaxtpc_labl import JAXTPCLablReader
 from .readers.jaxtpc_hits import JAXTPCHitsReader
+from .readers.jaxtpc_step_deposit import JAXTPCStepDepositReader
 
 log = logging.getLogger(__name__)
 
@@ -94,6 +96,10 @@ def canonical_plane_id(label):
 class JAXTPCDataset(ShardEventDataset):
     """LArTPC multimodal dataset with nested per-modality output.
 
+    The point clouds carry one truth reference, ``group`` (the JAXTPC group:
+    the key step and hits share). Labels are lookups from it into pysupera's
+    tables, read from ``labl`` when ``labels=`` is set (``docs/LABELS.md``).
+
     Parameters
     ----------
     data_root : str
@@ -107,58 +113,104 @@ class JAXTPCDataset(ShardEventDataset):
         modality root with matches. Mutually exclusive with ``split=``.
         Event names become ``'<run>/<file>_evtNNN'`` — unique across runs —
         so content-addressed noise seeds, holdout hashing and cache identity
-        never collide (single-run ``split=`` names are unchanged).
+        never collide (single-run ``split=`` names are unchanged). Nested
+        patterns work: doraemon's ``'j*/*'`` selects every task dir.
+    files : dict[str, str | list[str]], optional
+        Per-modality shard globs (``'step'``, ``'sensor'``, ``'hits'``,
+        ``'labl'``, and for edep-sim's step file ``'step_deposit'``) (``{'step': '.../step/*.h5', ...}``),
+        replacing ``data_root``/``split``/``runs`` discovery for every loaded
+        modality. Shards pair across modalities by their trailing filename
+        token (the doraemon task tag ``j000000-000004``), so each modality may
+        live under its own root — e.g. ``labl`` produced separately.
     modalities : tuple[str]
-        Any subset of ``'step'``, ``'sensor'``, ``'hits'``, ``'labl'``.
-        ``('labl',)`` and ``('sensor', 'labl')`` are invalid (see
-        README §Modality combinations).
+        Any non-empty subset of ``'step'``, ``'sensor'``, ``'hits'``.
     dataset_name : str
         File prefix (e.g., ``'sim'`` for ``sim_step_0000.h5``).
     volume : int or None
         Load only this volume index. ``None`` = all volumes.
-    labels : str | dict | None
-        Opt-in label-source decoration. ``labl`` is a label *source* (a
-        dimension table FK-joined onto ``step``/``hits``), **not** a modality.
-        A column name (e.g. ``'pdg'``) selects the segment column; a dict
-        carries ``key``/``keys``/``config``. ``None`` = no labels. (Legacy:
-        ``'labl'`` in ``modalities=`` also requests labels, deprecated.)
-    label_key : str
-        Which labl column to decorate the point clouds with. Must match a
-        column in the labl files (``'pdg'``, ``'cluster'``, ``'interaction'``,
-        ``'ancestor'``). Raw values from ``track_{label_key}`` are broadcast
-        to each deposit / pixel entry; use a downstream ``RemapSegment`` to
-        map raw values to task-specific class indices.
+    labels : tuple[str], 'all' or None
+        Read ``labl`` and write these per-point labels on ``step``/``hits``.
+        A panoptic level name (``'pysupera'`` — pysupera's own target, the
+        reference —, ``'fragment'``, ``'particle'``, ``'interaction'``, see
+        :data:`pimm_data._resolve.LEVELS`) stands for
+        that level's class and instance keys. Otherwise keys, each
+        ``(N, 1)``, named as pimm's PILArNet heads read them. The per-point
+        labels (``'all'``): classes ``segment_motif`` (shower, track,
+        michel, delta, le), ``segment_pid`` (photon, electron, muon, pion,
+        proton, le); ids ``instance_fragment``, ``instance_particle`` (rows
+        of ``particle``), ``instance_interaction`` (rows of
+        ``interaction``). Object properties broadcast to points, only when
+        named (their own values are ``particle`` / ``interaction`` table
+        columns): ``segment_pdg``, ``is_primary``, ``momentum``, ``vertex``
+        (``(N, 3)``). Which one is a training
+        target is the pipeline's choice (``Collect`` keys). Each is a lookup
+        over every point, so ask only for what is used. The tables
+        (``group``, ``track``, ``particle``, ``interaction``) come with any
+        of them. ``None``: no labl.
+    keypoints : tuple[str], 'all' or None
+        Read ``labl`` and add pysupera's keypoints, in 3D, in the detector
+        frame (``pimm_data._keypoints``): ``'all'`` (particle first / last
+        visible point and the interaction vertex), ``'particle'``,
+        ``'fragment'`` (pysupera's label file only), or kind names. Each
+        has its time, kind, momentum and object ids (the points'
+        ``instance_particle`` / ``instance_interaction``). With ``step``
+        loaded they are step's second row-space (``keypoint``,
+        ``keypoint_*``), moved by step's geometric transforms with
+        ``coord``; otherwise a part of their own, ``keypoint``. They are not
+        projected to hits: that is the detector simulation's geometry.
+    le_is_stuff : bool
+        Low-energy scatters are stuff, as in PILArNet, at each level by that
+        level's own class: -1 in ``instance_fragment`` where the motif is le,
+        in ``instance_particle`` where the pid is le; never in
+        ``instance_interaction``.
+    momentum : str
+        The per-point ``momentum`` is ``|p|`` of the instance at creation
+        (``'start'``, PILArNet's meaning) or at its first visible step
+        (``'first'``).
     min_deposits : int
         Minimum 3D deposits per event (step reader filter).
+    in_window_only : bool
+        Production v1 (edep-sim step + ``step_deposit``): keep only the steps
+        whose charge reaches some plane of this readout inside its window
+        (``step_deposit``'s ``in_window`` bits). By default every step is
+        kept, and ``step.in_window`` says which reach it.
+    allow_partial : bool
+        Missing or partial data raises by default: a shard absent from a
+        loaded modality, a shard that does not open, an event present in
+        some modalities and not others. True warns and reads what every
+        modality has (a corpus mid-build). Event filters are never gaps.
     include_physics : bool
         Whether step reader loads dx, theta, phi, charge, photons, etc.
-    label_keys : list or None
-        Which label datasets to load from labl files (None → all).
     transform : list or None
         Transform pipeline.
     loop, max_len, ignore_index : standard dataset parameters.
     """
 
 
+    VALID_MODALITIES = ('step', 'sensor', 'hits')
+    EXTRA_READERS = ('labl', 'step_deposit')
+
     def __init__(
         self,
         data_root,
         split='train',
         runs=None,
+        files=None,
         modalities=('step',),
         dataset_name='sim',
         volume=None,
         labels=None,
-        label_key='pdg',
-        label_config=None,
+        keypoints=None,
+        le_is_stuff=True,
+        momentum='start',
         min_deposits=0,
+        in_window_only=False,
         include_physics=True,
-        label_keys=None,
         transform=None,
         loop=1,
         max_len=-1,
         ignore_index=-1,
-        strict_lengths=False,
+        allow_partial=False,
         cache=False,
         num_time_steps=None,
         n_wires_per_plane=None,
@@ -181,47 +233,32 @@ class JAXTPCDataset(ShardEventDataset):
                 f"but modalities={self._modalities} does not include 'step'. "
                 "Add 'step' to modalities or set min_deposits=0.")
 
-        # ``labels=`` is the opt-in for label-source decoration: ``labl`` is a
-        # label *source* (a dimension table FK-joined onto a point cloud), NOT a
-        # modality. A string sets the label column (== legacy ``label_key``); a
-        # dict carries ``key``/``keys``/``config``. Back-compat: ``'labl'`` in
-        # ``modalities=`` still requests labels (deprecated — use ``labels=``).
-        if isinstance(labels, str):
-            label_key = labels
-        elif isinstance(labels, dict):
-            label_key = labels.get('key', label_key)
-            label_keys = labels.get('keys', label_keys)
-            label_config = labels.get('config', label_config)
-        self._want_labels = (labels is not None) or ('labl' in self._modalities)
-        if self._want_labels and not ({'step', 'hits'} & set(self._modalities)):
-            raise ValueError(
-                "labels were requested (labels=/'labl') but modalities has no "
-                "decoratable point cloud — need 'step' or 'hits'; "
-                f"modalities={self._modalities}.")
-        # Make the silent labels-skip-<modality> coupling loud: only 'step'/'hits'
-        # are FK-decoratable; any OTHER requested modality (e.g. 'sensor' — raw
-        # readout, no instance separation) passes through with no segment/instance.
-        if self._want_labels:
-            _undecorated = [m for m in self._modalities
-                            if m not in ('step', 'hits', 'labl')]
-            if _undecorated:
-                warnings.warn(
-                    f"labels= was requested but modality/-ies {_undecorated} are "
-                    "not label-decoratable (only 'step'/'hits' receive "
-                    "segment/instance) — they pass through raw, with no labels. "
-                    "Expected for 'sensor' (raw readout); flagged so you don't "
-                    "rely on supervision that isn't there.", stacklevel=2)
+        if labels is not None:
+            labels = _resolve.expand(labels)
+            if not {'step', 'hits'} & set(self._modalities):
+                raise ValueError(
+                    "labels= labels step or hits points; modalities="
+                    f"{self._modalities} has neither.")
+        elif momentum != 'start':
+            raise ValueError("momentum= shapes the momentum label; it needs "
+                             "labels=.")
+        if momentum not in ('start', 'first'):
+            raise ValueError(f"momentum={momentum!r}: 'start' or 'first'.")
+        if keypoints is not None:
+            keypoints = _keypoints.expand(keypoints)
+        self._keypoints = keypoints
+        use_labl = labels is not None or keypoints is not None
 
         self._dataset_name = dataset_name
         self._volume = volume
-        self._label_key = label_key
-        self._label_config = label_config
-        self._validate_label_config()
+        self._labels = labels
+        self._le_is_stuff = le_is_stuff
+        self._momentum = momentum
         self._min_deposits = min_deposits
+        self._in_window_only = in_window_only
         self._include_physics = include_physics
-        self._label_keys = label_keys
         self._max_len = max_len
-        self._strict_lengths = strict_lengths
+        self._allow_partial = allow_partial
         self._source_data_root = data_root
         # B2 runs=: multi-run selection in ONE dataset. A list/tuple names
         # runs verbatim; a string is a glob expanded once (sorted) against
@@ -236,8 +273,18 @@ class JAXTPCDataset(ShardEventDataset):
                     f"not both (got runs={runs!r}, split={split!r}).")
             split = self._expand_runs(runs, self._modalities)
         self._source_split = split
+        if files is not None:
+            missing = [m for m in self._modalities if m not in files] + (
+                ['labl'] if use_labl and 'labl' not in files
+                else [])
+            if missing:
+                raise ValueError(
+                    f"files= must name every loaded modality; missing "
+                    f"{missing} (got {sorted(files)}).")
+        files = dict(files or {})
 
         self.step_reader = None
+        self.step_deposit_reader = None
         self.sensor_reader = None
         self.labl_reader = None
         self.hits_reader = None
@@ -245,8 +292,24 @@ class JAXTPCDataset(ShardEventDataset):
         if 'step' in self._modalities:
             self.step_reader = JAXTPCStepReader(
                 data_root=self._modality_root('step'), split=split,
+                files=files.get('step'),
                 dataset_name=dataset_name, min_deposits=min_deposits,
                 include_physics=include_physics, volume=volume)
+            if self.step_reader.layout == 'edepsim':
+                # edep-sim's step: volumes, groups, charge are the readout
+                # simulation's, in its step_deposit
+                if files.get('step_deposit') is None and files:
+                    raise ValueError(
+                        "the step files are edep-sim's: files= must name "
+                        "'step_deposit' too (volumes, groups and charge are "
+                        "the readout simulation's)")
+                self.step_deposit_reader = JAXTPCStepDepositReader(
+                    data_root=self._modality_root('step_deposit'), split=split,
+                    files=files.get('step_deposit'),
+                    dataset_name=dataset_name, volume=volume)
+        if in_window_only and self.step_deposit_reader is None:
+            raise ValueError("in_window_only= selects edep-sim steps by "
+                             "step_deposit's in_window; there is none here")
 
         # sensor/hits readout auto-detection. Build the readers unfiltered
         # first so they can detect readout_type, then apply the volume
@@ -254,19 +317,21 @@ class JAXTPCDataset(ShardEventDataset):
         if 'sensor' in self._modalities:
             self.sensor_reader = JAXTPCSensorReader(
                 data_root=self._modality_root('sensor'), split=split,
+                files=files.get('sensor'),
                 dataset_name=dataset_name, planes='all',
                 n_wires_per_plane=n_wires_per_plane,
                 num_time_steps=num_time_steps,
                 pedestal_per_plane=pedestal_per_plane)
 
-        if self._want_labels:
+        if use_labl:
             self.labl_reader = JAXTPCLablReader(
                 data_root=self._modality_root('labl'), split=split,
-                dataset_name=dataset_name, label_keys=label_keys)
+                files=files.get('labl'), dataset_name=dataset_name)
 
         if 'hits' in self._modalities:
             self.hits_reader = JAXTPCHitsReader(
                 data_root=self._modality_root('hits'), split=split,
+                files=files.get('hits'),
                 dataset_name=dataset_name, planes='all')
 
         # Resolve readout_type once from whichever reader can tell us.
@@ -326,24 +391,16 @@ class JAXTPCDataset(ShardEventDataset):
             'split': self.split if isinstance(self.split, str) else 'custom',
         }
 
-        labl_by_volume = {}
+        labl = None
         if self.labl_reader is not None:
-            labl_by_volume = self._build_labl(self.labl_reader.read_event(real_idx))
+            labl = self.labl_reader.read_event(real_idx)
             if self._volume is not None:
-                # Drop labl volumes the user isn't loading (keeps the
-                # dataset's view consistent with ``volume=`` on other readers).
-                keep = f'v{self._volume}'
-                labl_by_volume = {k: v for k, v in labl_by_volume.items()
-                                  if k == keep}
-            if labl_by_volume:
-                data['labl'] = labl_by_volume
-
+                labl = {k: v for k, v in labl.items()
+                        if not k.startswith('v') or k == f'v{self._volume}'}
+        hits_raw = hits_gid = None
         if self.hits_reader is not None:
             hits_raw = self.hits_reader.read_event(real_idx)
-            data['hits'] = self._build_hits_cloud(hits_raw, labl_by_volume)
-            bridges = self._build_bridges(hits_raw)
-            if bridges:
-                data['bridges'] = bridges
+            data['hits'], hits_gid = self._build_hits_cloud(hits_raw)
 
         if self.sensor_reader is not None:
             data['sensor'] = self._build_sensor_cloud(
@@ -353,35 +410,86 @@ class JAXTPCDataset(ShardEventDataset):
             data['sensor']['name'] = data['name']
 
         if self.step_reader is not None:
-            data['step'] = self._build_step_cloud(
-                self.step_reader.read_event(real_idx), labl_by_volume)
+            data['step'] = self.step_reader.read_event(real_idx)
+            if self.step_deposit_reader is not None:
+                self._join_step_deposit(
+                    data['step'], self.step_deposit_reader.read_event(real_idx))
 
+        self._build_relations(data, labl, hits_raw, hits_gid)
+        fix = data.pop('_hit_fix', None)
+        if labl is not None:
+            for on in ('step', 'hits'):
+                if on not in data or not self._labels:
+                    continue
+                f = fix if on == 'hits' else None
+                if not f:
+                    # a point's labels are its group's: resolved per group
+                    _resolve.resolve_by_group(data, on, self._labels,
+                                              momentum=self._momentum,
+                                              le_is_stuff=self._le_is_stuff)
+                    continue
+                _resolve.point_refs(data, on, f)
+                _resolve.resolve(data, on, self._labels,
+                                 momentum=self._momentum,
+                                 le_is_stuff=self._le_is_stuff)
+                _resolve.drop_point_refs(data[on])
+            if self._keypoints:
+                _keypoints.attach(
+                    data, _keypoints.build(
+                        data, self._keypoints, le_is_stuff=self._le_is_stuff,
+                        fragment_points=self.labl_reader.layout == 'label'),
+                    'step' if 'step' in data else 'keypoint')
         return data
 
     # ------------------------------------------------------------------
     # Per-modality builders
     # ------------------------------------------------------------------
 
-    def _build_step_cloud(self, step_raw, labl_by_volume):
-        """3D deposit sub-dict; decorates with segment/instance if labl present."""
-        sub = {}
-        for k, v in step_raw.items():
-            sub[k] = v  # coord, energy, volume_id, physics — readers emit bare
+    def _join_step_deposit(self, st, sd):
+        """Production v1: the readout simulation's view of edep-sim's steps.
 
-        if labl_by_volume and 'volume_id' in sub:
-            segment, instance = self._decorate_step_from_labl(
-                sub['volume_id'], labl_by_volume)
-            sub['segment'] = segment
-            sub['instance'] = instance
-            for out, kind, lk in self._track_axes():
-                if kind == 'self':
-                    sub[out] = instance[:, None]   # the per-deposit track id
-                    continue
-                seg_axis, _ = self._decorate_step_from_labl(
-                    sub['volume_id'], labl_by_volume, label_key=lk)
-                sub[out] = seg_axis[:, None]
-
-        return sub
+        Each step gets its ``volume_id`` (-1: in no volume), its group
+        (``group_local``, volume-local, 0-based; -1 outside), ``charge`` /
+        ``photons`` (NaN outside) and ``in_window`` (1 when its charge reaches
+        some plane inside the readout window); ``_n_groups`` per volume. Then
+        ``volume=`` and ``in_window_only=`` select steps, in file order."""
+        n = len(st['coord'])
+        vid = np.full(n, -1, np.int32)
+        grp = np.full(n, -1, np.int32)
+        inw = np.zeros(n, np.int32)
+        q = np.full(n, np.nan, np.float32)
+        ph = np.full(n, np.nan, np.float32)
+        for v, d in sd.items():
+            r = d['rows']
+            if len(r) and r[-1] >= n:
+                raise ValueError(f"step_deposit volume {v}: row {int(r[-1])}, "
+                                 f"the step file has {n} steps")
+            if (vid[r] >= 0).any():
+                raise ValueError(f"step_deposit volume {v}: steps already in "
+                                 "another volume")
+            vid[r] = v
+            grp[r] = d['group']
+            if 'in_window' in d:
+                inw[r] = d['in_window'] != 0
+            if 'charge' in d:
+                q[r] = d['charge']
+            if 'photons' in d:
+                ph[r] = d['photons']
+        keep = None
+        if self._volume is not None:
+            keep = vid == self._volume
+        if self._in_window_only:
+            keep = (inw == 1) if keep is None else keep & (inw == 1)
+        st['volume_id'] = vid[:, None]
+        st['group_local'] = grp
+        st['in_window'] = inw[:, None]
+        if self._include_physics:
+            st['charge'], st['photons'] = q[:, None], ph[:, None]
+        st['_n_groups'] = {v: d['n_groups'] for v, d in sd.items()}
+        if keep is not None:
+            for k, a in list(st.items()):
+                if isinstance(a, np.ndarray) and len(a) == n:
+                    st[k] = a[keep]
 
     def _build_sensor_cloud(self, sensor_raw):
         """Merge per-plane sensor raw into a point cloud + raw passthrough."""
@@ -477,73 +585,349 @@ class JAXTPCDataset(ShardEventDataset):
             geom[canonical_plane_id(label)] = entry
         return geom
 
-    def _build_hits_cloud(self, hits_raw, labl_by_volume):
-        """Merge per-plane hits raw into a point cloud + raw passthrough.
-
-        Attaches ``segment`` when labl available (via group_to_track chain).
-        ``instance`` is always attached (== group_id).
-        """
-        coord_keys = self._coord_keys()
+    def _build_hits_cloud(self, hits_raw):
+        """Merge the planes' hit entries into one cloud. Returns it and the
+        entries' volume-local group ids (``_build_relations`` turns them into
+        the ``group`` reference)."""
         planes, coord, energy, plane_id, raw = self._merge_plane_dotted(
             hits_raw, prefix='hits', value_key='charge',
-            coord_keys=coord_keys, extra_keys=('group_id',))
-        # instance = per-entry group_id (already int32 from the reader, so
-        # no astype copy needed)
-        instance = (np.concatenate([raw[p]['group_id'] for p in planes], axis=0)
-                    if planes else np.zeros(0, dtype=np.int32))
+            coord_keys=self._coord_keys(), extra_keys=('group_id',))
+        gid = [raw[p]['group_id'] for p in planes]
+        sub = {'coord': coord, 'energy': energy, 'plane_id': plane_id,
+               'planes': planes, 'readout_type': self._readout_type}
+        return sub, gid
 
-        sub = {
-            'coord': coord, 'energy': energy, 'plane_id': plane_id,
-            'instance': instance, 'planes': planes, 'raw': raw,
-            'readout_type': self._readout_type,
-        }
-        if labl_by_volume:
-            sub['segment'] = self._decorate_hits_from_labl(
-                planes, raw, hits_raw, labl_by_volume)
-            for out, kind, lk in self._track_axes():
-                if kind == 'self':
-                    sub[out] = instance[:, None]   # bare instance (group_id)
+    # ------------------------------------------------------------------
+    # Relations: the group hub and the label tables (docs/LABELS.md)
+    # ------------------------------------------------------------------
+
+    def _build_relations(self, data, supera, hits_raw, hits_gid):
+        """Parts and references (docs/LABELS.md).
+
+        Step and hits carry nothing above the group: one ``group`` reference
+        per deposit / hit entry. The group is the correspondence key the two
+        share, so it exists without labl too. Each deposit's group is read
+        from step (``deposit_to_group``), else from labl's or hits' copy (files
+        before step carried it); each hit entry's from hits' own group ids. Everything from
+        the group up — its Geant4 track, the track's owning fragment, the
+        particle and interaction tables — comes from labl alone.
+
+        ``group`` — one row per JAXTPC group, event-wide (each volume's local
+        ids are offset by the group counts of the volumes before it, as
+        pysupera does, since a particle can cross volumes): ``volume``,
+        ``track`` (ref -> ``track``, labl's visible tracks; -1 if the readout
+        saw none of it) and ``fragment`` (ref -> ``particle``: the track's
+        owner, gathered here so every walk starts ``group.fragment``). ``step.group`` / ``hits.group`` reference it;
+        ``step.qs`` is the deposit's share of its group's step charge: step's
+        ``qs_fractions`` when it carries them, else derived from step charge
+        (the same to float16). ``particle`` and
+        ``interaction`` are the labl tables with their row references
+        declared. Hits only cross-check group counts."""
+        # deposit -> group from step itself (where it belongs), popped so it
+        # never reaches the step part as a column of its own
+        step_d2g, step_ng, step_qs = {}, {}, None
+        st0 = data.get('step')
+        if st0 is not None:
+            step_qs = st0.pop('qs_local', None)
+        if st0 is not None and '_n_groups' in st0:
+            step_ng = st0.pop('_n_groups')
+            gl = st0.pop('group_local')
+            if len(gl):
+                vid0 = st0['volume_id'].ravel()
+                step_d2g = {v: gl[vid0 == v] for v in np.unique(vid0).tolist()}
+        if supera is None and hits_raw is None and not step_ng:
+            return
+        per_vol = {}       # v -> dict(n, track, ovr, d2g, inw)
+
+        def _volume(v, n, what):
+            """The volume's entry; group counts must agree across files."""
+            d = per_vol.get(v)
+            if d is None:
+                if supera is not None:
+                    # labl decides which volumes exist; a volume with groups
+                    # that labl lacks would load silently unlabelled
+                    if n and (self._volume is None or v == self._volume):
+                        raise ValueError(
+                            f"volume {v}: {n} groups in {what} but labl has "
+                            "no such volume — the files are not the same event/task")
+                    return None
+                d = per_vol[v] = dict(n=n)
+            elif d['n'] != n:
+                raise ValueError(
+                    f"volume {v}: {d['n']} groups in labl/hits, {n} in "
+                    f"{what} — the files are not the same event/task")
+            return d
+
+        if supera is not None:
+            n_part = len(supera.get('particle', {}).get('parent', ()))
+            for k, vd in supera.items():
+                if k.startswith('v'):
+                    gf_ = vd['group_fragment']
+                    g2t_ = vd.get('group_to_track', gf_)
+                    if len(gf_) != len(g2t_):
+                        raise ValueError(f"labl {k}: group_fragment has {len(gf_)} "
+                                         f"groups, group_to_track {len(g2t_)}")
+                    if len(gf_) and (np.min(gf_) < -1 or np.max(gf_) >= n_part):
+                        raise ValueError(f"labl {k}: group_fragment outside the "
+                                         f"{n_part} particle rows")
+                    per_vol[int(k[1:])] = dict(
+                        n=len(gf_),
+                        track=vd.get('group_to_track'),
+                        gfrag=vd['group_fragment'],
+                        planes={c[len('plane_'):]: p for c, p in vd.items()
+                                if c.startswith('plane_')},
+                        d2g=vd.get('deposit_to_group'),
+                        inw=vd.get('deposit_in_window'))
+        if hits_raw is not None:
+            counts = {int(k.rsplit('_v', 1)[1]): int(n)
+                      for k, n in hits_raw.items() if k.startswith('n_groups_v')}
+            for k, g2t in hits_raw.items():     # older files: no attr
+                if k.startswith('group_to_track_v'):
+                    v = int(k.rsplit('_v', 1)[1])
+                    if counts.setdefault(v, len(g2t)) != len(g2t):
+                        raise ValueError(
+                            f"volume {v}: hits n_groups {counts[v]}, "
+                            f"group_to_track has {len(g2t)}")
+            for v, n in counts.items():
+                d = _volume(v, n, 'hits')
+                if d is None:
                     continue
-                sub[out] = self._decorate_hits_from_labl(
-                    planes, raw, hits_raw, labl_by_volume,
-                    label_key=lk)[:, None]
-        return sub
+                hd = hits_raw.get(f'deposit_to_group_v{v}')
+                if d.get('d2g') is None:
+                    d['d2g'] = hd
+                elif hd is not None and not np.array_equal(d['d2g'], hd):
+                    raise ValueError(f"volume {v}: deposit_to_group in labl "
+                                     f"differs from hits")
+        if hits_raw is not None and supera is None:
+            # hits without a group count (format 3) and nothing else to give
+            # one: the volume's groups are at least those its hits name
+            for k, g in hits_raw.items():
+                if k.startswith('hits.') and k.endswith('.group_id') and len(g):
+                    v = int(k.split('.')[1].split('_')[1])
+                    if v not in per_vol and v not in step_ng:
+                        per_vol[v] = dict(n=0)
+                    if v in per_vol:
+                        per_vol[v]['n'] = max(per_vol[v]['n'], int(g.max()) + 1)
+        for v, n in step_ng.items():
+            d = _volume(v, n, 'step')
+            if d is None:
+                continue
+            if v in step_d2g:
+                old = d.get('d2g')
+                if old is not None and not np.array_equal(old, step_d2g[v]):
+                    raise ValueError(f"volume {v}: deposit_to_group in step "
+                                     f"differs from labl/hits")
+                d['d2g'] = step_d2g[v]
+        # Every copy of the same JAXTPC array must agree: group_to_track in
+        # hits (older files) and labl's; qs_fractions in step and
+        # hits (to float16 ulps: the readout runs round apart).
+        for v, d in per_vol.items():
+            copies = [(w, np.asarray(a)) for w, a in (
+                ('labl', d.get('track')),
+                ('hits', None if hits_raw is None
+                 else hits_raw.get(f'group_to_track_v{v}'))) if a is not None]
+            for w, a in copies[1:]:
+                if not np.array_equal(a, copies[0][1]):
+                    raise ValueError(f"volume {v}: group_to_track in {w} "
+                                     f"differs from {copies[0][0]}")
+            hq = None if hits_raw is None else \
+                hits_raw.get(f'qs_fractions_v{v}')
+            if hq is not None and step_qs is not None:
+                sq = step_qs.ravel()[st0['volume_id'].ravel() == v]
+                if len(sq) != len(hq) or not np.allclose(
+                        sq, hq, atol=2e-3, equal_nan=True):
+                    raise ValueError(f"volume {v}: qs_fractions in step "
+                                     f"differs from hits")
+        if self._volume is not None:
+            per_vol = {v: d for v, d in per_vol.items() if v == self._volume}
+        if not per_vol:
+            return
+        vols = sorted(per_vol)
+        base, b = {}, 0
+        for v in vols:
+            base[v] = b
+            b += per_vol[v]['n']
+        cat = lambda key, dt: np.concatenate(
+            [np.asarray(per_vol[v][key]).astype(dt) if per_vol[v].get(key)
+             is not None else np.full(per_vol[v]['n'], -1, dt) for v in vols])
+        group = {'volume': np.concatenate(
+                     [np.full(per_vol[v]['n'], v, np.int32) for v in vols]),
+                 '_roles': {}}
+        if supera is not None:
+            group['fragment'] = cat('gfrag', np.int32)
+            group['_roles']['fragment'] = ('ref', 'particle')
+        if supera is not None and 'track' in supera:
+            # everything above the group comes from labl only: group -> track
+            # (Geant4 id -> visible-track row), and group -> fragment, which is
+            # pysupera's own owner of the group (-1: pysupera left it unowned)
+            trk = supera['track']
+            tid = np.asarray(trk['id'], np.int64)
+            if len(tid) > 1 and not (np.diff(tid) > 0).all():
+                raise ValueError("labl track/id is not sorted and unique")
+            g2t = cat('track', np.int64)
+            row = np.full(len(g2t), -1, np.int32)
+            if len(tid):
+                pos = np.minimum(np.searchsorted(tid, g2t), len(tid) - 1)
+                row = np.where(tid[pos] == g2t, pos, -1).astype(np.int32)
+            group['track'] = row
+            group['_roles']['track'] = ('ref', 'track')
+            data['track'] = dict(trk, _roles={})
+        data['group'] = group
+
+        if 'step' in data and 'volume_id' in data['step']:
+            st = data['step']
+            vid = st['volume_id'].ravel()
+            ref = np.full(len(vid), -1, np.int32)
+            inw = np.zeros(len(vid), np.int32)
+            has_inw = any(per_vol[v].get('inw') is not None for v in vols)
+            for v in vols:
+                d2g = per_vol[v].get('d2g')
+                mask = vid == v
+                if not mask.any():
+                    continue
+                if d2g is None:
+                    if per_vol[v]['n']:
+                        raise ValueError(
+                            f"volume {v}: {per_vol[v]['n']} groups but no "
+                            "file gives the step deposits' deposit_to_group "
+                            "(a step without groups needs the hits or labl "
+                            "that carry it)")
+                    continue
+                if len(d2g) != int(mask.sum()):
+                    raise ValueError(
+                        f"volume {v}: {len(d2g)} deposit_to_group entries, "
+                        f"{int(mask.sum())} step deposits")
+                if len(d2g) and (np.min(d2g) < -1 or np.max(d2g) >= per_vol[v]['n']):
+                    raise ValueError(
+                        f"volume {v}: deposit_to_group outside its "
+                        f"{per_vol[v]['n']} groups")
+                ref[mask] = np.where(d2g >= 0, d2g + base[v], -1)
+                if per_vol[v].get('inw') is not None:
+                    inw[mask] = per_vol[v]['inw']
+            st['group'] = ref
+            if has_inw:
+                # labl's: does the deposit's charge reach the readout window
+                # (an unowned group is out of it, or under threshold)
+                st['in_window'] = inw[:, None]
+            if step_qs is not None and len(step_qs) == len(ref):
+                # JAXTPC's own qs_fractions, carried by step
+                st['qs'] = np.where(ref >= 0, step_qs.ravel(), np.nan) \
+                    .astype(np.float32)[:, None]
+            elif not len(ref):      # no deposits: same keys as any event
+                st['qs'] = np.zeros((0, 1), np.float32)
+            elif 'charge' in st:
+                # A deposit's share of its group's recombined charge — JAXTPC's
+                # qs_fractions, which is exactly this (to float16): a step
+                # quantity, the weight that splits a hit's charge over the
+                # deposits of its group. Derived, so no file needs to carry it.
+                q = st['charge'][:, 0].astype(np.float64)
+                tot = np.bincount(np.maximum(ref, 0), weights=np.where(
+                    ref >= 0, q, 0.0), minlength=len(group['volume']))
+                st['qs'] = np.where(ref >= 0, q / np.maximum(
+                    tot[np.maximum(ref, 0)], 1e-30), np.nan) \
+                    .astype(np.float32)[:, None]
+            st.setdefault('_roles', {})['group'] = ('ref', 'group')
+
+        if 'hits' in data:
+            h = data['hits']
+            if hits_raw.get('_group_id_space', 'volume') == 'plane':
+                # Each plane is numbered on its own: plane id k means nothing on
+                # another plane or in step. Only labl's per-plane map
+                # (plane_<P>/group) ties a plane id to its volume group; without
+                # it, hits keep the plane-local id, which groups the entries of
+                # one block within its plane and references nothing.
+                if supera is None:
+                    h['plane_group'] = (np.concatenate(hits_gid).astype(np.int32)
+                                        if hits_gid else np.zeros(0, np.int32))
+                    hits_gid = None
+                else:
+                    mapped = []
+                    for plane, gid in zip(h['planes'], hits_gid):
+                        v, pk = int(plane.split('_')[1]), plane.split('_', 2)[2]
+                        if v not in base:
+                            mapped.append(gid)
+                            continue
+                        m = per_vol[v].get('planes', {}).get(pk, {}).get('group')
+                        if m is None:
+                            raise ValueError(
+                                f"{plane}: hits group ids are plane-local but "
+                                "labl has no plane_<P>/group map for this plane")
+                        m = np.asarray(m, np.int64)
+                        ng = hits_raw.get(f'n_groups_plane:{plane}')
+                        if ng is not None and len(m) != ng:
+                            raise ValueError(
+                                f"{plane}: labl's plane map has {len(m)} groups, "
+                                f"the hits plane {ng}")
+                        if len(m) and (m.min() < 0 or m.max() >= per_vol[v]['n']):
+                            raise ValueError(
+                                f"{plane}: labl's plane map points outside volume "
+                                f"{v}'s {per_vol[v]['n']} groups")
+                        if len(gid) and (gid.max() >= len(m) or gid.min() < 0):
+                            raise ValueError(
+                                f"{plane}: plane group id out of range of labl's "
+                                f"map ({len(m)} groups)")
+                        mapped.append(m[gid])
+                    hits_gid = mapped
+            elif supera is not None and any(
+                    'group' in c for d in per_vol.values()
+                    for c in d.get('planes', {}).values()):
+                raise ValueError(
+                    "labl has plane_<P>/group maps (plane-local hits) but the "
+                    "hits file's group_id_space is 'volume' — not the same layout")
+            if hits_gid is not None:
+                refs = []
+                for plane, gid in zip(h['planes'], hits_gid):
+                    v = int(plane.split('_')[1])
+                    if v in base and len(gid) and (
+                            gid.min() < -1 or gid.max() >= per_vol[v]['n']):
+                        raise ValueError(
+                            f"{plane}: hit group id outside volume {v}'s "
+                            f"{per_vol[v]['n']} groups — the files are not "
+                            "the same event/task")
+                    refs.append(np.where(gid >= 0, gid + base[v], -1)
+                                if v in base else np.full(len(gid), -1))
+                h['group'] = (np.concatenate(refs).astype(np.int32) if refs
+                              else np.zeros(0, np.int32))
+                h.setdefault('_roles', {})['group'] = ('ref', 'group')
+            if supera is not None:
+                # pysupera's per-hit labels where they are not the group's:
+                # off-sensor hits get none, split groups' hits their own
+                fix, o = [], 0
+                for plane, gid in zip(h['planes'], hits_gid):
+                    v, pk = int(plane.split('_')[1]), plane.split('_', 2)[2]
+                    c = per_vol.get(v, {}).get('planes', {}).get(pk)
+                    if c:
+                        if 'on_sensor' in c and len(c['on_sensor']) != len(gid):
+                            raise ValueError(f"{plane}: labl on_sensor has "
+                                             f"{len(c['on_sensor'])} hits, "
+                                             f"hits {len(gid)}")
+                        if 'override_index' in c:
+                            oi = np.asarray(c['override_index'])
+                            if not (len(oi) == len(c.get('override_fragment', ()))
+                                    == len(c.get('override_instance', ()))) or (
+                                    len(oi) and (oi.min() < 0 or oi.max() >= len(gid))):
+                                raise ValueError(
+                                    f"{plane}: labl overrides inconsistent with the "
+                                    f"plane's {len(gid)} hits")
+                        fix.append((o, len(gid), c))
+                    o += len(gid)
+                data['_hit_fix'] = fix
+
+        if supera is not None:
+            part = dict(supera['particle'])
+            part['_roles'] = {c: ('ref', 'particle') for c in (
+                'fragment', 'instance', 'fragment_instance', 'fragment_parent',
+                'instance_parent', 'parent', 'ancestor') if c in part}
+            part['_roles']['interaction'] = ('ref', 'interaction')
+            data['particle'] = part
+            data['interaction'] = dict(supera.get('interaction', {}),
+                                       _roles={})
 
     def _coord_keys(self):
         """Per-plane column names that build the sensor/hits coord vector."""
         if self._readout_type == 'pixel':
             return ('py', 'pz', 'time')
         return ('wire', 'time')
-
-    def _build_labl(self, labl_flat):
-        """Convert flat labl_v{N}_col keys into nested {v{N}: {col: arr}}.
-
-        Key format ``labl_v{idx}_{col}``; ``col`` may contain underscores, so
-        the greedy ``(.+)`` captures it whole."""
-        by_volume = {}
-        for k, v in labl_flat.items():
-            m = re.match(r'labl_(v\d+)_(.+)', k)
-            assert m is not None, k
-            by_volume.setdefault(m.group(1), {})[m.group(2)] = v
-        return by_volume
-
-    def _build_bridges(self, hits_raw):
-        """Extract per-volume bridge arrays (g2t, deposit_to_group, qs_fractions).
-
-        Under a ``volume=`` filter (F13), keep only that volume's bridges — the
-        hits reader still loads every volume's ``*_v{N}`` tables, but the other
-        volumes' points are not loaded, so carrying their group machinery is
-        wasted payload that confuses downstream consumers."""
-        want = None if self._volume is None else str(self._volume)
-        bridges = {}
-        for k, v in hits_raw.items():
-            if (k.startswith('group_to_track_v')
-                    or k.startswith('deposit_to_group_v')
-                    or k.startswith('qs_fractions_v')):
-                if want is not None and k.rsplit('_v', 1)[1] != want:
-                    continue
-                bridges[k] = v
-        return bridges
 
     # ------------------------------------------------------------------
     # Helpers
@@ -603,141 +987,22 @@ class JAXTPCDataset(ShardEventDataset):
 
         return planes, coord, energy, plane_id, raw_nested
 
-    def _validate_label_config(self):
-        """Reject ``label_config`` specs the JAXTPC path can't honor (F4).
 
-        JAXTPC labl is per-volume ``track`` tables value-keyed by ``track_ids``
-        — there is no event-level or ``particle`` table as in LUCiD. So a spec
-        that LUCiD's shared ``decorate_labels`` would satisfy (event scope,
-        ``('particle'/'event', col)`` source) has no JAXTPC analog. Raise here
-        rather than silently dropping the axis, so the same ``label_config``
-        either produces the named key on both detectors or fails loud — never
-        diverges quietly. Supported: ``scope='point'`` with ``source='self'``
-        (emit the per-point track id) or ``source=('track', col)`` (value-keyed
-        gather of ``track_<col>``)."""
-        if not self._label_config:
-            return
-        for spec in self._label_config:
-            out = spec.get('out', '?')
-            scope = spec.get('scope', 'point')
-            if scope != 'point':
-                raise ValueError(
-                    f"JAXTPCDataset label_config[{out!r}]: scope={scope!r} "
-                    "unsupported (no event-level labl table); use scope='point'.")
-            src = spec.get('source', 'self')
-            ok = (src == 'self'
-                  or (isinstance(src, (tuple, list)) and len(src) == 2
-                      and src[0] == 'track'))
-            if not ok:
-                raise ValueError(
-                    f"JAXTPCDataset label_config[{out!r}]: source={src!r} "
-                    "unsupported; use 'self' or ('track', <column>). "
-                    "(LUCiD's ('particle'/'event', …) tables have no JAXTPC "
-                    "analog — this would silently drop the axis.)")
-            kb = spec.get('keyed_by')
-            if kb is not None and kb != 'track_ids':
-                raise ValueError(
-                    f"JAXTPCDataset label_config[{out!r}]: keyed_by={kb!r} "
-                    "unsupported; JAXTPC track columns are keyed by 'track_ids'.")
+def production_files(data_root, readout, tasks='*', bucket='*'):
+    """``files=`` for a dprod production v1 campaign's ``data/`` directory::
 
-    def _track_axes(self):
-        """``(out_key, kind, column)`` for each point-scope ``label_config`` axis.
+        data/edepsim/<bucket>/edepsim_<task>_step.h5
+        data/jaxtpc_<ro>/<bucket>/jaxtpc_<ro>_<task>/{sensor,hits,step_deposit}/*.h5
+        data/supera_<ro>/<bucket>/supera_<ro>_<task>/supera_<ro>_<task>.h5
 
-        ``kind='self'`` → emit the bare per-modality ``instance`` axis under the
-        named key (parity with LUCiD ``source='self'``, where ``self`` == the
-        ``instance`` identifier); ``kind='track'`` → value-keyed
-        per-volume gather of ``track_<column>`` to emit named schema keys (e.g.
-        ``segment_pid`` from ``track_pdg``). Validated by
-        :meth:`_validate_label_config`, so unsupported specs raise at
-        construction and are never silently dropped here."""
-        if not self._label_config:
-            return []
-        axes = []
-        for spec in self._label_config:
-            if spec.get('scope', 'point') != 'point':
-                continue
-            src = spec.get('source', 'self')
-            if src == 'self':
-                axes.append((spec['out'], 'self', None))
-            elif (isinstance(src, (tuple, list)) and len(src) == 2
-                    and src[0] == 'track'):
-                axes.append((spec['out'], 'track', src[1]))
-        return axes
-
-    def _decorate_step_from_labl(self, volume_id, labl_by_volume,
-                                 label_key=None):
-        """Broadcast per-track labl data onto each step deposit.
-
-        Uses ``labl[vN]['deposit_to_track']`` (row-aligned to the volume's
-        step deposits) as the per-deposit FK, then looks up
-        ``labl[vN]['track_{label_key}']`` via binary search on ``track_ids``.
-        ``label_key`` defaults to ``self._label_key``; pass an explicit key to
-        gather a different axis (used by ``label_config``).
-        """
-        vid_flat = volume_id.ravel()
-        n_total = vid_flat.shape[0]
-        instance = np.full(n_total, -1, dtype=np.int32)
-        segment = np.full(n_total, -1, dtype=np.int32)
-        meta_col = f'track_{label_key or self._label_key}'
-
-        for vkey, vdata in labl_by_volume.items():
-            vol_num = int(vkey[1:])
-            mask = vid_flat == vol_num
-            if not mask.any():
-                continue
-            if 'deposit_to_track' not in vdata:
-                continue
-            per_dep_tid = vdata['deposit_to_track'].astype(np.int32)
-            n_vol = int(mask.sum())
-            if per_dep_tid.shape[0] != n_vol:
-                log.warning("labl.%s.deposit_to_track len %d != step vol %d len %d",
-                            vkey, per_dep_tid.shape[0], vol_num, n_vol)
-                continue
-            instance[mask] = per_dep_tid
-
-            if 'track_ids' in vdata and meta_col in vdata:
-                # value-keyed gather on track_ids (shared primitive; guards
-                # empty track_ids, which the old inline searchsorted crashed on)
-                segment[mask] = gather_with_fill(
-                    per_dep_tid, vdata[meta_col], keyed_by=vdata['track_ids'])
-
-        return segment, instance
-
-    def _decorate_hits_from_labl(self, planes, raw_nested, hits_flat,
-                                 labl_by_volume, label_key=None):
-        """Per-hits-entry segment label via group_to_track → track lookup.
-
-        ``label_key`` defaults to ``self._label_key``; pass an explicit key to
-        gather a different axis (used by ``label_config``)."""
-        meta_col = f'track_{label_key or self._label_key}'
-        all_labels = []
-        for plane in planes:
-            cols = raw_nested[plane]
-            gid = cols['group_id']
-            # plane label is 'volume_{v}_{U|V|Y}' — extract volume index
-            vol_idx_str = plane.split('_')[1]
-            vkey = f'v{vol_idx_str}'
-
-            n = gid.shape[0]
-            labels = np.full(n, -1, dtype=np.int32)
-
-            g2t_key = f'group_to_track_v{vol_idx_str}'
-            g2t = hits_flat.get(g2t_key)
-            if g2t is None or vkey not in labl_by_volume:
-                all_labels.append(labels)
-                continue
-            vdata = labl_by_volume[vkey]
-            if 'track_ids' not in vdata or meta_col not in vdata:
-                all_labels.append(labels)
-                continue
-
-            # group_id → track_id hop, then value-keyed gather on track_ids
-            valid = (gid >= 0) & (gid < len(g2t))
-            tids = np.where(valid, g2t[gid], -1)
-            labels = gather_with_fill(
-                tids, vdata[meta_col], keyed_by=vdata['track_ids'])
-            all_labels.append(labels)
-
-        if not all_labels:
-            return np.zeros(0, dtype=np.int32)
-        return np.concatenate(all_labels, axis=0)
+    ``tasks`` / ``bucket``: glob patterns (``'j000000-00000[0-4]'``,
+    ``'j000000'``). Shards pair by the task token (``j000000-000004``)."""
+    import os
+    j = os.path.join
+    sim = j(data_root, f'jaxtpc_{readout}', bucket, f'jaxtpc_{readout}_{tasks}')
+    sup = j(data_root, f'supera_{readout}', bucket, f'supera_{readout}_{tasks}')
+    out = {'step': j(data_root, 'edepsim', bucket, f'edepsim_{tasks}_step.h5'),
+           'labl': j(sup, f'supera_{readout}_{tasks}.h5')}
+    for m in ('sensor', 'hits', 'step_deposit'):
+        out[m] = j(sim, m, '*.h5')
+    return out

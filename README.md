@@ -20,17 +20,23 @@ underscore-prefixed** dict (`step_coord`, `sensor_wire`, …) + per-part `offset
 ### Install
 
 ```bash
-pip install -e /path/to/pimm-data
+pip install -e /path/to/pimm-data                                    # a checkout
+pip install "pimm-data @ git+https://github.com/OmarAlterkait/pimm-data@<rev>"   # pinned
 ```
+
+Dependencies: `numpy`, `h5py`, `hdf5plugin`, `scipy`, `torch>=2.5`. Optional:
+`SharedArray` (`cache=True`), `jax` (`dense_ops_jax`). Consumers should pin a
+revision: the API still changes between minor versions.
 
 ### Load a JAXTPC dataset
 
 ```python
 from pimm_data import JAXTPCDataset
 
-ds = JAXTPCDataset(data_root="/path/to/jaxtpc_data", split="", modalities=("step", "labl"))
+ds = JAXTPCDataset(data_root="/path/to/jaxtpc_data", split="", modalities=("step",),
+                   labels=("segment_motif", "instance_fragment"))
 sample = ds.get_data(0)          # numpy arrays, no transforms
-print(sample["step"].keys())     # coord, energy, volume_id, segment, instance, ...
+print(sample["step"].keys())     # coord, energy, group, segment_motif, instance_fragment, ...
 ```
 
 ### Load a LUCiD dataset
@@ -68,22 +74,21 @@ ds = JAXTPCDataset(
     data_root="/path/to/jaxtpc_data",
     split="",
     modalities=("step",),
-    labels="pdg",                       # labl is a label source (attaches segment/instance)
+    labels=("segment_motif",),          # read labl; per-point motif class
     transform=[
         dict(type="Apply", on="step", transforms=[
-            dict(type="RemapSegment", scheme="motif_5cls"),
             dict(type="GridSample", grid_size=0.5, mode="train",
                  return_grid_coord=True),
         ]),
         dict(type="Collect", parts={
-            "step": dict(keys=("coord", "grid_coord", "segment"),
+            "step": dict(keys=("coord", "grid_coord", "segment_motif"),
                          feat_keys=("coord", "energy"))}),
     ],
 )
 loader = DataLoader(ds, batch_size=4, num_workers=4,
                     collate_fn=collate_fn, pin_memory=True)
 batch = next(iter(loader))
-# batch -> step_coord, step_grid_coord, step_segment, step_feat, step_offset, ...
+# batch -> step_coord, step_grid_coord, step_segment_motif, step_feat, step_offset, ...
 ```
 
 > **`transform` takes a plain list of dicts**, not a `Compose` object.
@@ -97,11 +102,13 @@ batch = next(iter(loader))
 > sit directly in `data_root/step/` with no split subdirectory, pass
 > `split=''`.
 
-> **`labels=`** opt-in attaches `segment`/`instance` from `labl` (JAXTPC:
-> `labels='pdg'|'cluster'|'interaction'|'ancestor'` picks the source column;
-> LUCiD: `labels=True`). `labl` is a *label source*, not a modality — prefer
-> `labels=` over putting `'labl'` in `modalities` (still accepted, deprecated).
-> Use `RemapSegment` to map raw values to task-specific class indices.
+> **`labels=`** reads `labl`. JAXTPC: name the per-point labels wanted —
+> classes `segment_motif`, `segment_pid`; ids `instance_fragment`,
+> `instance_particle`, `instance_interaction` (`'all'` is these five), or a level
+> (`'pysupera'`, `'fragment'`, `'particle'`, `'interaction'`). Object properties
+> (`segment_pdg`, `is_primary`, `momentum`, `vertex`) are `particle` / `interaction`
+> table columns, broadcast to points only when named. `Collect` picks the target.
+> LUCiD: `labels=True` attaches `segment`/`instance`. See docs/LABELS.md.
 
 ---
 
@@ -114,7 +121,7 @@ batch = next(iter(loader))
 | `step`   | 3D energy deposits (one row per Geant4 simulation step) | Standard HEP abbreviation. |
 | `sensor` | Aggregated detector readout (pixels, wires, or PMTs) | What the detector measures. |
 | `hits`   | Per-particle charge attribution at sensor elements | Natural detector term ("PMT hits" in WC, "track hits" in TPC). |
-| `labl`   | Metadata dimension tables (PDG, interaction, ancestry) | Short for "labels." |
+| `labl`   | Label tables (JAXTPC: pysupera's; read via `labels=`) | Short for "labels." |
 
 These appear as directory names (`step/`), HDF5 file tags
 (`sim_step_0000.h5`), and top-level keys (`data['step']`).
@@ -123,35 +130,30 @@ These appear as directory names (`step/`), HDF5 file tags
 
 | Column     | Meaning | Lives inside |
 |------------|---------|-------------|
-| `segment`  | Semantic segmentation class ID per point | `data['step']['segment']`, `data['hits']['segment']` |
-| `instance` | Instance segmentation ID per point | `data['step']['instance']`, `data['hits']['instance']` |
+| `segment`  | Semantic segmentation class ID per point (LUCiD) | `data['step']['segment']`, `data['hits']['segment']` |
+| `instance` | Instance segmentation ID per point (LUCiD) | `data['step']['instance']`, `data['hits']['instance']` |
+| `segment_*` / `instance_*` | Named per-point classes / ids (JAXTPC, PILArNet names) | `data['step']['segment_motif']`, `data['hits']['instance_particle']`, … |
 
-`segment` and `instance` are **not** modalities — they are per-point
-label columns attached when `labl` is in the modalities tuple.
+These are **not** modalities — they are per-point label columns attached
+when labels are requested.
 
 ### Foreign-key arrays
 
 | FK array | Meaning | Scope |
 |----------|---------|-------|
-| `deposit_to_track` | Step deposit → track ID | Per volume, in `labl` |
-| `deposit_to_group` | Step deposit → hits group ID | Per volume, in `bridges` |
-| `group_to_track`   | Hits group → track ID | Per volume, in `bridges` |
+| `deposit_to_group` | Step deposit → hits group ID | Per volume, in the hits file; loaded as `step.group` |
+| `group_to_track`   | Hits group → track ID | Per volume, in the hits file (supera `labl`: the same `group_to_track`) |
 
 All are suffixed `_v{N}` for multi-volume detectors (e.g. `deposit_to_group_v0`).
 
-### The `bridges` dict
+### The `group` part
 
-`bridges` appears as a top-level key only when `hits` is loaded
-(JAXTPC only). It holds the FK arrays linking step, hits, and labl:
-
-```python
-data['bridges'] = {
-    'group_to_track_v0':   (G0,),   # hits group_id → track_id
-    'deposit_to_group_v0': (N_v0,), # step row → hits group_id
-    'qs_fractions_v0':     ...,     # charge-sharing fractions
-    # ... _v1, _v2, etc.
-}
-```
+`group` appears whenever `hits` is loaded or `labels=` is set (JAXTPC only):
+one row per JAXTPC group, event-wide (`volume`; with labels also `track`,
+`fragment`).
+`step.group` and `hits.group` reference it, and `step.qs` is each deposit's
+share of its group's charge. It is the step <-> hits correspondence, with or
+without labels.
 
 ---
 
@@ -160,8 +162,16 @@ data['bridges'] = {
 Each dataset expects sharded HDF5 files organized by modality:
 
 ```
-data_root / [modality_subdir/] / [split/] / {dataset_name}_{modality}_{shard:04d}.h5
+data_root / [modality/] / [split/] / [modality/] / {dataset_name}_{modality}_{tag}.h5
 ```
+
+Events are `event_NNN` groups (format 1, LUCiD, optical) or `entry_NNNNNN`
+groups (JAXTPC format 2). Format-2 files carry a campaign-unique `event_id` in
+`/dprod/events` and on each entry; the joint index checks it across modalities.
+Layouts no root expresses (doraemon: modality folders inside per-task folders)
+take `files=` — a glob or list of globs per dataset — instead of
+`data_root`/`split`. `runs=` (a list of run dirs, or a glob such as `'run_*'`)
+reads several run directories as one dataset.
 
 **JAXTPC** (`dataset_name='sim'`):
 
@@ -185,11 +195,12 @@ data_root/
 
 **Path resolution rules:**
 
-1. **Modality subdirectory** — `data_root/modality/` is checked first.
-   If it doesn't exist, the reader falls back to `data_root` directly.
+1. **Modality subdirectory** — `data_root/modality/` is used when it exists;
+   otherwise the reader root is `data_root` itself.
 
-2. **Split subdirectory** — Readers glob `reader_root/split/{name}_{mod}_*.h5`
-   first, falling back to `reader_root/{name}_{mod}_*.h5` if empty.
+2. **Split subdirectory** — Readers glob, in order,
+   `reader_root/split/{name}_{mod}_*.h5`, `reader_root/split/{mod}/{name}_{mod}_*.h5`,
+   then `reader_root/{name}_{mod}_*.h5`; the first that matches wins.
    `split=''` (LUCiD default) skips the split subdirectory entirely.
 
 3. **Only requested modalities must be present** — Directories for
@@ -201,9 +212,17 @@ physics `(file, event_num)` in every loaded modality. The index is the
 *intersection* of each modality's present events per shard, so an event missing
 from one modality (a production gap, a corrupt/dangling shard, or filtered out
 by `min_deposits`/`min_segments`) is dropped from **all** loaded modalities to
-keep them aligned — never silently misaligned. Shards align by sorted-glob
-position; set `strict_lengths=True` to raise on any cross-modality shard/event
-mismatch instead of aligning on the intersection.
+keep them aligned — never silently misaligned. Shards pair by identity — the
+run and the trailing filename tag (`sim_step_0054.h5` ↔ `sim_hits_0054.h5`) —
+not by glob position.
+
+Missing or partial data **raises** by default: a shard missing from one
+modality, a shard that does not open, or an event present in some modalities
+and not others. `allow_partial=True` (reading a corpus mid-build) turns these
+into a warning and reads what every modality has. An event filter is not a gap.
+Two modalities naming different `event_id`s for the same event always raises,
+as does a dataset whose files come from more than one production
+(`ds.provenance` holds what wrote each modality).
 
 ---
 
@@ -216,14 +235,11 @@ Each modality produces a sub-dict at a top-level key of the same name.
 | `step`   | 3D truth deposits (one row per Geant4 step) | 3D |
 | `sensor` | Raw sparse detector response | 2D (wire), 3D (pixel, PMT) |
 | `hits`   | Per-particle decomposition of `sensor` | same as `sensor` |
-| `labl`   | Dimension tables: per-track metadata | — |
 
-`labl` has no point cloud — it attaches `segment` and `instance`
-columns to an instance-bearing modality (`step` or `hits`). Two
-combinations are rejected:
-
-- `('labl',)` — nothing to join against.
-- `('sensor', 'labl')` — `sensor` is aggregated, no per-particle info.
+JAXTPC takes `step`, `sensor`, `hits` in any combination; `labels=` adds the
+label tables and per-point labels on `step`/`hits` (it needs one of them).
+LUCiD also accepts `labl` as a modality; `('labl',)` and `('sensor', 'labl')`
+are rejected there (nothing to join against).
 
 ---
 
@@ -238,8 +254,9 @@ data = ds.get_data(idx)
 #     'step':    {...},    # when 'step' in modalities
 #     'sensor':  {...},    # when 'sensor' in modalities
 #     'hits':    {...},    # when 'hits' in modalities
-#     'labl':    {...},    # when 'labl' in modalities
-#     'bridges': {...},    # JAXTPC only, when 'hits' in modalities
+#     'labl':    {...},    # LUCiD, when 'labl' in modalities
+#     'group':   {...},    # JAXTPC, when 'hits' is loaded or labels= is set
+#     'track', 'particle', 'interaction': {...},   # JAXTPC, labels= only
 # }
 ```
 
@@ -256,9 +273,13 @@ data['step'] = {
     # include_physics=True (default):
     'dx': (N, 1), 'theta': (N, 1), 'phi': (N, 1),
     'charge': (N, 1), 'photons': (N, 1), 't0_us': (N, 1),
-    # present only when 'labl' is also in modalities:
-    'instance': (N,) int32,     # = raw Geant4 track_id
-    'segment':  (N,) int32,     # = track_{label_key} value
+    # hits loaded or labels= set:
+    'group':    (N,) int32,     # ref -> group (-1: no group)
+    'qs':       (N, 1) float32, # share of its group's charge
+    # labels= only, the names asked for: (N, 1) each, except vertex (N, 3)
+    'segment_motif': ..., 'instance_particle': ..., 'vertex': ..., ...
+    '_roles': {...},           # non-default roles: group -> ('ref','group'),
+                               # instance_* -> ('label', key)
 }
 
 data['sensor'] = {
@@ -267,34 +288,39 @@ data['sensor'] = {
     'plane_id':     (M, 1) int32,
     'planes':       [str, ...],        # plane labels in plane_id order
     'readout_type': 'wire' | 'pixel',
-    'raw': {plane_label: {...}},       # per-plane arrays before merge
+    'raw': {plane_label: {...}},       # per-plane arrays before merge (wire)
+    'name': str,
+    # wire only — the dense-path COO (role 'raw', never subsampled):
+    'wire': (M,) int32, 'time': (M,) int32, 'value': (M,) float32,
+    'plane_gid': (M,) int32,
+    'shape': {plane_label: (n_wires, n_time)}, 'pedestal': {plane_label: int},
 }
 
 data['hits'] = {
     'coord':        (E, D) float32,
     'energy':       (E, 1) float32,
     'plane_id':     (E, 1) int32,
-    'instance':     (E,) int32,        # = group_id
+    'group':        (E,) int32,        # ref -> group
     'planes':       [str, ...],
     'readout_type': 'wire' | 'pixel',
-    'raw': {plane_label: {...}},
-    # present only when 'labl' is also in modalities:
-    'segment':      (E,) int32,        # = track_{label_key} via group_to_track
+    # labels= only, as for step
 }
 
-data['labl'] = {              # keyed by volume
-    'v0': {'track_ids': (T0,), 'deposit_to_track': (N_v0,),
-           'track_pdg': (T0,), 'track_cluster': (T0,),
-           'track_interaction': (T0,), 'track_ancestor': (T0,)},
-    'v1': {...},
+data['group'] = {             # hits loaded or labels= set
+    'volume': (G,) int32,        # + 'track', 'fragment' (refs) with labels=
 }
-
-data['bridges'] = {           # only when 'hits' is loaded
-    'group_to_track_v0':   (G0,),
-    'deposit_to_group_v0': (N_v0,),
-    'qs_fractions_v0':     ...,
-}
+# labels= only (pysupera's tables; columns in docs/LABELS.md):
+data['track']       = {'id', 'fragment', ...}           # (T,)
+data['particle']    = {'pdg', 'parent', 'ancestor', 'fragment', 'instance',
+                       'interaction', '*_sem_type', 'mass', 'start_pos', ...,
+                       # derived at load:
+                       'motif', 'pid', 'is_primary', 'momentum_start',
+                       'momentum_first'}                 # (P,)
+data['interaction'] = {'x', 'y', 'z', 'time', 'vertex' (I, 3), ...}   # (I,)
 ```
+
+Row references between tables are `('ref', table)` roles (`particle.parent`,
+`group.track`, …): collate shifts them so they stay valid across a batch.
 
 ### LUCiD sub-dicts
 
@@ -305,6 +331,7 @@ data['step'] = {
     'time':        (N, 1) float32,
     'track_idx':   (N,) int32,        # FK → labl.track
     'contained':   (N,) bool,         # step inside detector volume
+    'group_id':    (N,) int32,
     # include_physics=True (default):
     'direction':   (N, 3), 'beta_start': (N, 1), 'n_cherenkov': (N, 1),
     # present when 'labl' in modalities:
@@ -325,25 +352,29 @@ data['hits'] = {
     'sensor_idx':   (E,) int32,
     'particle_idx': (E,) int32,
     'instance':     (E,) int32,       # = particle_idx
+    'time_reco':    (E, 1) float32,
+    'digit_idx':    (E,) int32,
+    'emission_process': (E,) int8,
     # present when 'labl' in modalities:
     'segment':      (E,) int32,       # = labl.particle.category
 }
 
 data['labl'] = {
-    'event':    {'t0': () float32, 'contained': () bool},
-    'particle': {'category': (P,) int32, 'contained': (P,) bool,
-                 'ancestor_particle_idx': (P,) int32, ...},
-    'track':    {'track_id': (T,) int32, 'pdg': (T,) int32,
-                 'parent_id': (T,) int32, 'particle_idx': (T,) int32,
-                 'ancestor': (T,) int32,
-                 'ancestor_particle_idx': (T,) int32, ...},
+    'event':       {'t0': () float32, 'contained': () bool},
+    'interaction': {'source_type', 't0', 'vertex_x/y/z', 'neutrino_pdg',
+                    'neutrino_energy_MeV', 'n_primaries', 'n_particles',
+                    'contained', 'interaction_channel',
+                    'primary_{pdgs,energies,track_ids}_{data,offsets}'},  # (I,), CSR
+    'particle':    {'category': (P,) int32, 'contained': (P,) bool,
+                    'interaction_idx': (P,) int32,      # FK → interaction
+                    'ancestor_particle_idx': (P,) int32,
+                    '{,ext_}genealogy_{data,offsets}'},                    # CSR
+    'track':       {'track_id', 'pdg', 'parent_id', 'particle_idx', 'ancestor',
+                    'ancestor_particle_idx', 'interaction', 'initial_energy',
+                    'n_cherenkov'},                                       # (T,)
+    'window':      {'digit_offsets', 'window_start', 'window_end'},       # per trigger window
 }
 ```
-
-LUCiD's HDF5 also carries a `per_interaction/` group (per-neutrino-vertex
-metadata: source type, t0, vertex, neutrino PDG/energy, primaries CSR).
-The reader does not yet surface it; expose it when pile-up workflows
-need per-vertex grouping.
 
 ### Instance and segment semantics
 
@@ -351,20 +382,35 @@ need per-vertex grouping.
 
 | Dataset | Modality | `instance` = |
 |---------|----------|-------------|
-| JAXTPC  | `step`   | `track_id` (raw Geant4 track ID) |
-| JAXTPC  | `hits`   | `group_id` (hits' native grouping) |
+| JAXTPC  | both     | named: `instance_fragment` / `instance_particle` (rows of `data['particle']`), `instance_interaction` (rows of `data['interaction']`) |
 | LUCiD   | both     | `particle_idx` (FK into labl.particle) |
 
+JAXTPC instance ids are table rows per event (`get_data`): shared by step and
+hits, with gaps; stuff and unowned points are -1. The dataset tags them
+`('label', key)`, so `Collect(parts=...)` + collate compacts them per event and
+makes them unique across the batch (-1 stays -1). Both `Collect` forms carry
+roles (the single-part form is one unprefixed part), so batching is the same
+for either.
+
+**Mixing (Mix3D).** `dict(type='Mix3D', prob=p)` after `Collect` (train pipeline
+only, before `ToDevice`) merges events `2i` and `2i+1`
+of a `Collect`-ed batch (either form) by their offsets alone, so it works for any keys a
+pipeline collects. It is correct because of roles: ids that must stay apart are
+`('label', …)` or `('ref', part)` and are batch-unique after collate. A pipeline
+that collects its own ids declares them in `Collect(..., roles=...)`; an id left
+`point`-role would collide. Event-level tensors are refused (a merged pair has no
+single value), and a batch without roles raises. Nothing is summed or densified:
+a mixed sparse readout carries both events' rows.
 If a task needs uniform instance convention, remap in a transform.
 
-**Segment** carries raw label values controlled by `label_key`:
+**Segment**:
 
-| Dataset | Source | Raw values |
+| Dataset | Source | Values |
 |---------|--------|------------|
-| JAXTPC  | `track_{label_key}` | PDG codes (default), cluster IDs, etc. |
+| JAXTPC  | named | `segment_motif`, `segment_pid`, raw `segment_pdg` |
 | LUCiD   | `labl.particle.category` | Detector-specific category integers |
 
-Use `RemapSegment` to map raw values to dense class indices:
+Use `RemapSegment` to map raw values (e.g. `segment_pdg`, with `key=`) to dense class indices:
 
 ```python
 dict(type='RemapSegment', scheme='motif_5cls')
@@ -404,21 +450,45 @@ dict(type='Apply', on='step', transforms=[
 
 Terminal transform. `parts={part: dict(keys=…, feat_keys=…, …)}` pulls each
 part's keys, builds `feat` (concatenated `feat_keys`), tensorizes numpy → torch,
-and flattens to **`part_key`** (`step_coord`, `step_segment`, `step_feat`) plus
+and flattens to **`part_key`** (`step_coord`, `step_segment_motif`, `step_feat`) plus
 a derived `<part>_offset` and a `_roles` map for non-default-role keys. `name` /
 `split` pass through. `offset_keys_dict=` declares extra offsets (e.g. a second
 row-space); `roles=` tags keys (`raw` / `edge` / `instance` / `label` / `event`).
 
 ```python
 dict(type='Collect', parts={
-    'step': dict(keys=('coord', 'grid_coord', 'segment'),
+    'step': dict(keys=('coord', 'grid_coord', 'segment_motif'),
                  feat_keys=('coord', 'energy'))})
-# Batch (after collate_fn): step_coord, step_grid_coord, step_segment,
+# Batch (after collate_fn): step_coord, step_grid_coord, step_segment_motif,
 #                           step_feat, step_offset, name, split, _roles
 ```
 
 `ToTensor` is **not needed** — `Collect` tensorizes (enabling fd-IPC under
-`num_workers>0`). `Collect` must be **last**.
+`num_workers>0`). `Collect` ends the per-event part of the pipeline.
+
+### After Collect: the batch tail and `EventLoader`
+
+Transforms listed after `Collect` run **per batch**, after collate: the dataset
+splits the list there (`dataset.transform` = up to `Collect`, run per event in
+the workers; `dataset.batch_transform` = the rest). Batch transforms are
+`Mix3D` (CPU, before `ToDevice`), `ToDevice(device=…)`, then device-side ones
+such as `Densify`. A transform placed on the wrong side raises when the
+pipeline is built.
+
+`EventLoader` is a `DataLoader` that runs the tail:
+
+```python
+from pimm_data import EventLoader
+loader = EventLoader(ds, batch_size=4, shuffle=True, num_workers=4, seed=0,
+                     distributed=False)
+for epoch in range(n_epochs):
+    loader.set_epoch(epoch)
+    for batch in loader:
+        ...
+```
+
+A plain `DataLoader(collate_fn=collate_fn)` also works when the pipeline has no
+tail.
 
 ### Practical configs
 
@@ -440,34 +510,38 @@ transform=[
 ]
 ```
 
-**Supervised segmentation (step, labels='pdg'):**
+**Semantic segmentation (step, `labels=('segment_motif',)`):**
 
 ```python
 transform=[
     dict(type='Apply', on='step', transforms=[
-        dict(type='RemapSegment', scheme='motif_5cls'),
         dict(type='NormalizeCoord', center=[0, 0, 0], scale=4000.0),
         dict(type='GridSample', grid_size=0.001, mode='train', return_grid_coord=True),
     ]),
     dict(type='Collect', parts={
-        'step': dict(keys=('coord', 'grid_coord', 'segment'),
+        'step': dict(keys=('coord', 'grid_coord', 'segment_motif'),
                      feat_keys=('coord', 'energy'))}),
 ]
 ```
 
-**Instance segmentation on hits (labels):**
+**Particle panoptic on hits (`labels=('segment_pid', 'instance_particle')`):**
 
 ```python
 transform=[
     dict(type='Apply', on='hits', transforms=[
-        dict(type='RemapSegment', scheme='motif_5cls'),
         dict(type='GridSample', grid_size=1.0, mode='train', return_grid_coord=True),
     ]),
     dict(type='Collect', parts={
-        'hits': dict(keys=('coord', 'grid_coord', 'segment', 'instance'),
+        'hits': dict(keys=('coord', 'grid_coord', 'segment_pid', 'instance_particle'),
                      feat_keys=('coord', 'energy'))}),
 ]
 ```
+
+pysupera is the reference. Its panoptic target is `segment_motif` +
+`instance_particle` (`labels=('pysupera',)`); the other pairs are `segment_motif` +
+`instance_fragment`, `segment_pid` + `instance_particle`; `instance_interaction` is
+class-agnostic. A model that reads the bare `segment`/`instance` gets pysupera's with
+`dict(type='Copy', keys_dict={'segment_motif': 'segment', 'instance_particle': 'instance'})`.
 
 Ready-to-run data-loader recipes for many challenges live in `configs/`
 (see `docs/CAMPAIGN.md`).
@@ -483,7 +557,7 @@ from torch.utils.data import DataLoader
 from pimm_data import JAXTPCDataset, collate_fn
 
 ds = JAXTPCDataset(data_root="...", modalities=("step",),
-                   labels="pdg", transform=[...])
+                   labels=("segment_motif",), transform=[...])
 loader = DataLoader(ds, batch_size=4, num_workers=4,
                     collate_fn=collate_fn, pin_memory=True)
 ```
@@ -549,11 +623,10 @@ LUCiD (`wc_*`) or JAXTPC (`sim_*`) v3 datasets via one code path
   contention scaling.
 * **`transcode_codec.py`** — re-encode production HDF5 between codecs
   (gzip → blosc/zstd/lz4) to compare file size and read speed.
-* **`examples/bench_dense.py`** — times the post-collate dense tail
-  (`Densify`→`AddNoise`→`Digitize`) CPU vs GPU (`ToDevice`) on real
-  doraemon wire data (`/sdf/data/neutrino/doraemon/wire_test_00_00_02`), and verifies the output bit-exact against a manual
-  numpy scatter and a device-independent numpy oracle (`coherent_numpy=True`).
-  Measured ~29× GPU speedup; only the sparse COO crosses PCIe.
+
+(`examples/bench_dense.py` timed the old `Densify`→`AddNoise`→`Digitize` tail;
+`AddNoise`/`Digitize` moved to helix with the forward model, so it no longer
+runs.)
 
 **Codec finding:** JAXTPC loading is bound by gzip **decompression**
 (CPU/GIL-serial — scales with worker *processes*, not threads), not
@@ -580,7 +653,6 @@ batch['step_offset']         # tensor([N0, N0+N1, ...])  (B,), no leading 0
 # batch['sensor_offset'] = chunks/event, batch['sensor_wave_offset'] = samples/event
 ```
 
-`point_collate_fn` adds mix-up augmentation.
 `inseg_collate_fn` flattens instance-segmentation query batches.
 
 ### Performance tips
@@ -602,13 +674,17 @@ batch['step_offset']         # tensor([N0, N0+N1, ...])  (B,), no leading 0
 |---|---|---|---|
 | `data_root` | str | *(required)* | Root directory with modality subdirectories |
 | `split` | str | `'train'` | Split subdirectory. Pass `''` for flat layouts. |
-| `modalities` | tuple | `('step',)` | Subset of `'step'`, `'sensor'`, `'hits'`, `'labl'` |
+| `runs` | list/str/None | `None` | Run directories (list, or a glob such as `'run_*'`) read as one dataset |
+| `files` | dict/None | `None` | `{modality: glob or [globs]}` for every loaded modality (and `labl` with `labels=`), replacing the `data_root`/`split` search |
+| `modalities` | tuple | `('step',)` | Subset of `'step'`, `'sensor'`, `'hits'` |
 | `dataset_name` | str | `'sim'` | File prefix (matches `sim_step_*.h5`) |
+| `allow_partial` | bool | `False` | Warn instead of raising on missing/partial data (see Data layout) |
 | `volume` | int/None | `None` | Single-volume filter. `None` = all volumes. |
-| `label_key` | str | `'pdg'` | Labl column for `segment`: `'pdg'`, `'cluster'`, `'interaction'`, `'ancestor'` |
+| `labels` | tuple/str/None | `None` | Read `labl`; the per-point labels to write (PILArNet names, or `'all'`) |
+| `le_is_stuff` | bool | `True` | Low-energy scatters keep their class, get no fragment/particle instance |
+| `momentum` | str | `'start'` | `momentum` key: `|p|` at creation or first visible step (`'first'`) |
 | `min_deposits` | int | `0` | Drop events with fewer deposits |
 | `include_physics` | bool | `True` | Load dx, theta, phi, charge, photons, t0_us |
-| `label_keys` | list/None | `None` | Whitelist of labl datasets to load (`None` = all) |
 | `transform` | list/None | `None` | List of transform dicts (NOT a Compose object) |
 | `max_len` | int | `-1` | Cap on event count (`-1` = no cap) |
 | `cache` | bool | `False` | Shared-memory caching (requires `SharedArray`) |
@@ -624,6 +700,10 @@ batch['step_offset']         # tensor([N0, N0+N1, ...])  (B,), no leading 0
 | `min_segments` | int | `0` | Drop events with fewer step segments |
 | `include_physics` | bool | `True` | Load direction, beta_start, n_cherenkov |
 | `pe_threshold` | float | `0.0` | Drop hits entries with PE ≤ threshold |
+| `labels` | bool/None | `None` | Attach `segment`/`instance` to `step`/`hits` (needs `labl` in `modalities`) |
+| `label_config` | dict/None | `None` | Options for the label decoration |
+| `pmt_positions` / `pmt_positions_file` | array/str/None | `None` | PMT geometry when the shards do not carry it |
+| `allow_partial` | bool | `False` | Warn instead of raising on missing/partial data |
 | `transform` | list/None | `None` | List of transform dicts |
 
 ### MultiModalEventDataset
@@ -641,7 +721,7 @@ joint index; this layer only owns *which events exist and which split they're in
 | `sources` | list[dict] | *(required)* | Per-source `dict(name=…, label=…, config_id=…)` (subdir + integer event label) |
 | `data_root` | str/None | `None` | Root containing the source subdirs |
 | `split` | str | `'train'` | `'train'` \| `'val'` \| `'test'` \| `'all'` |
-| `holdout` | dict/None | `None` | `dict(seed=…, n_per_config=…)` — deterministic, hash-keyed partition |
+| `holdout` | dict/None | `None` | `dict(seed=…, fractions=(train, val, test))` (hash buckets) or `dict(seed=…, n_per_config=k)` (k events per source, smallest hash) |
 | `min_points` | int | `0` | Drop events with fewer points (post-aggregation) |
 | `max_events_per_source` | int | `-1` | Cap per source (`-1` = no cap) |
 | `mixture` | list/None | `None` | Per-source sampling weights |
@@ -667,7 +747,7 @@ packed `adc` (ΣL,) is a second row-space. Key params: `data_root`,
 Loads PILArNet-M directly from packed HDF5 (no per-event preprocessing). Key
 parameters: `data_root`, `split='train'`, `revision='v2'` (`'v1'`/`'v2'`/`'v3'`),
 `energy_threshold=0.0`, `min_points=1024`, `max_len=-1`,
-`remove_low_energy_scatters=False`, and event-overlay options
+`remove_low_energy_scatters=False`, `old_pid_mapping=False`, and event-overlay options
 (`overlay_n_events`, `overlay_prob`, `overlay_allow_repeats`). 5 semantic
 classes (shower/track/michel/delta/led).
 
@@ -689,16 +769,24 @@ src/pimm_data/
     optical.py         OpticalDataset (PMT light, per-chunk waveforms; label/east_west)
     multimodal.py      MultiModalEventDataset (source-mixture + holdout wrapper)
     pilarnet.py        PILArNetH5Dataset (PILArNet-M h5)
-    readers/           Per-modality HDF5 readers (incl. optical_sensor)
+    readers/           Per-modality HDF5 readers on ShardReaderBase (readers/_base.py)
     _dataset_base.py   ShardEventDataset base + modality validation
     _joint_index.py    build_joint_index — cross-modality event alignment
+    _shard_meta.py     per-shard index metadata (present events, event_id), cached
+    _provenance.py     what wrote each modality; one production per dataset
+    _holdout.py        hash-based split assignment
+    _resolve.py        JAXTPC label resolution (labl tables -> per-point labels)
+    supera_labl.py     write a JAXTPC labl file from pysupera output (CLI)
     _roles.py          per-part roles + role-driven batching primitives
     transform.py       Compose, TRANSFORMS, Collect, Apply, MultiCrop, ...
     detector_transforms.py  Apply, MultiCrop, AggregateSensorHits,
                             SetupGraph/BuildNexus/Align, PDGToSemantic, RemapSegment
     batch_ops.py       to_batched_coords, split_event (boundary helpers)
-    collate.py         collate_fn, point_collate_fn, inseg_collate_fn
+    collate.py         collate_fn, inseg_collate_fn, mix_pairs
+    loader.py          EventLoader (DataLoader + the tail after Collect)
     builder.py         DATASETS, build_dataset
+    geometry.py        plane registry for Densify (data/*.json)
+    testing.py         synthetic fixtures (make_jaxtpc_sample, make_lucid_sample, ...)
     utils/pdg.py       pdg_to_semantic(pdg, scheme)
 configs/               campaign data-loader recipes (see docs/CAMPAIGN.md)
 ```
@@ -706,7 +794,7 @@ configs/               campaign data-loader recipes (see docs/CAMPAIGN.md)
 ## Tests
 
 ```bash
-pytest                              # full suite, synthetic fixtures (~0.5 s)
+pytest                              # full suite, synthetic fixtures (~20 s)
 pytest tests/test_lucid.py          # one file
 pytest -k labl                      # filter by name
 ```
@@ -765,7 +853,7 @@ Typical runtimes (Sherlock-class shared FS, warm cache):
 
 | Scope                                    | Wall time |
 |------------------------------------------|-----------|
-| Synthetic suite (`pytest`)               | ~0.5 s    |
+| Synthetic suite (`pytest`)               | ~20 s     |
 | Single small config (e.g. `config_000006`) | ~7 s    |
 | Single large config (e.g. `config_000003`)             | ~40 s |
 | Full 18-config sweep (sequential)        | ~10 min   |

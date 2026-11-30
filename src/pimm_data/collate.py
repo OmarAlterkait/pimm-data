@@ -5,9 +5,7 @@ Author: Xiaoyang Wu (xiaoyang.wu.cs@gmail.com)
 Please cite our work if the code is helpful to you.
 """
 
-import random
 from collections.abc import Mapping, Sequence
-import numpy as np
 import torch
 from torch.utils.data.dataloader import default_collate
 
@@ -29,11 +27,27 @@ def collate_with_roles(samples):
     keys = [k for k in samples[0] if k != '_roles']
     parts = _roles.parts_from_keys(keys, roles)
     col = lambda key: [s[key] for s in samples]
-    offs = lambda part: [s[f'{part}_offset'] for s in samples]
+    # the bare form's part is '' and its offset is plain 'offset'
+    okey = lambda part: f'{part}_offset' if part else 'offset'
+    offs = lambda part: [s[okey(part)] for s in samples]
+    owner = lambda key: _roles.part_of(key, parts) or ('' if '' in parts else None)
     out = {}
+    # label columns: ('label', grp) compacts on its own; ('label', space, ok)
+    # jointly over every column of its id space, so one object keeps one id
+    # in all of them (step points, hits points, keypoints)
+    groups = {}
     for key in keys:
         spec = roles.get(key)
-        if key.endswith('_offset'):
+        if spec is not None and _roles.role_kind(spec) == 'label':
+            gid = ('space', spec[1]) if _roles.is_space_label(spec) else ('key', key)
+            groups.setdefault(gid, []).append(key)
+    for grp_keys in groups.values():
+        out.update(_roles.cat_label_group({k: col(k) for k in grp_keys}))
+    for key in keys:
+        if key in out:
+            continue
+        spec = roles.get(key)
+        if key == 'offset' or key.endswith('_offset'):
             out[key] = _roles.cat_offset(col(key)); continue
         kind = _roles.role_kind(spec) if spec is not None else None
         if kind == _roles.EVENT:
@@ -41,12 +55,16 @@ def collate_with_roles(samples):
         elif kind == 'edge':
             tgt = spec[1]
             if tgt == 'self':
-                out[key] = _roles.cat_edge_self(col(key), offs(_roles.part_of(key, parts)))
+                out[key] = _roles.cat_edge_self(col(key), offs(owner(key)))
             else:
                 src, dst = tgt
                 out[key] = _roles._shift_concat(col(key), offs(src), offs(dst))
-        elif kind == 'label':
-            out[key] = _roles.cat_label_col(col(key))
+        elif kind == 'ref':
+            if okey(spec[1]) not in samples[0]:
+                raise KeyError(
+                    f"collate: {key!r} references part {spec[1]!r}, which was "
+                    f"not collected; collect both with Collect(parts=...).")
+            out[key] = _roles.cat_ref(col(key), offs(spec[1]))
         elif kind in (_roles.POINT, _roles.RAW, 'instance'):
             out[key] = _roles.cat_point(col(key))
         elif spec is None:
@@ -63,10 +81,40 @@ def collate_with_roles(samples):
     return out
 
 
-def collate_fn(batch, mix_prob=0):
+def mix_pairs(batch):
+    """Mix3D on a role-collated batch: events ``2i`` and ``2i+1`` become one.
+
+    Merging events is offset bookkeeping only: every ``*_offset`` (each part's
+    and each second row-space's) keeps the end of every pair. It needs nothing
+    from key names, so it holds for any keys a pipeline collects — what makes
+    it correct is the roles. Ids that must stay apart across events are
+    ``('label', …)`` (compacted, batch-unique) or ``('ref', part)`` (shifted to
+    the batch's rows) after collate, so a merged pair never shares one. A
+    ``point``-role column is per-event by contract: an id carried that way
+    would collide, so declare its role in ``Collect``. An event-level tensor
+    (one row per event) has no meaning for a merged pair and is refused.
+    """
+    roles = batch.get('_roles', {})
+    events = [k for k, r in roles.items() if k in batch
+              and r is not None and _roles.role_kind(r) == _roles.EVENT
+              and isinstance(batch[k], torch.Tensor)]
+    if events:
+        raise ValueError(f"mix: event-level keys {events} cannot follow two "
+                         f"events merged into one; drop them or the Mix3D.")
+    out = dict(batch)
+    for k, v in batch.items():
+        if (k == 'offset' or k.endswith('_offset')) \
+                and isinstance(v, torch.Tensor) and len(v) > 1:
+            out[k] = torch.cat([v[1:-1:2], v[-1:]])
+    return out
+
+
+def collate_fn(batch):
     """
     collate function for point cloud which support dict and list,
     'coord' is necessary to determine 'offset'
+
+    Mixing is not collate's job: ``Mix3D`` after ``Collect`` does it.
     """
     if not isinstance(batch, Sequence):
         raise TypeError(f"{batch.dtype} is not supported.")
@@ -110,35 +158,7 @@ def collate_fn(batch, mix_prob=0):
         return default_collate(batch)
 
 
-def point_collate_fn(batch, mix_prob=0):
-    assert isinstance(
-        batch[0], Mapping
-    )  # currently, only support input_dict, rather than input_list
-    batch = collate_fn(batch)
-    if random.random() < mix_prob:
-        if "instance" in batch.keys():
-            offset = batch["offset"]
-            start = 0
-            num_instance = 0
-            for i in range(len(offset)):
-                if i % 2 == 0:
-                    num_instance = max(batch["instance"][start : offset[i]])
-                if i % 2 != 0:
-                    mask = batch["instance"][start : offset[i]] != -1
-                    batch["instance"][start : offset[i]] += num_instance * mask
-                start = offset[i]
-        if "offset" in batch.keys():
-            batch["offset"] = torch.cat(
-                [batch["offset"][1:-1:2], batch["offset"][-1].unsqueeze(0)], dim=0
-            )
-    return batch
-
-
-def gaussian_kernel(dist2: np.array, a: float = 1, c: float = 5):
-    return a * np.exp(-dist2 / (2 * c**2))
-
-
-def inseg_collate_fn(batch, mix_prob=0):
+def inseg_collate_fn(batch):
     """
     Collate function for instance segmentation that handles lists of data dictionaries.
     Each item in the batch is a list of data dictionaries (one per query).

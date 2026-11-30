@@ -19,58 +19,67 @@ import copy
 from collections.abc import Sequence, Mapping
 
 from ._registry import Registry
+from ._roles import row_space as _row_space
 
 TRANSFORMS = Registry("transforms")
 
 
-# Generic multi-task label schema (D22/D25): any key named segment_*/
-# instance_*/target_* is a per-point label axis, plus these per-point FK
-# columns. They must survive N-changing transforms (GridSample, dropout, …)
-# rather than being silently dropped or length-mismatched.
-_INDEX_SCHEMA_PREFIXES = ("segment", "instance", "target")
-_INDEX_PER_POINT_KEYS = ("particle_idx", "sensor_idx", "plane_id")
-
-# Keys index_operator always carries through a point subsample. The schema
-# axes (segment_*/instance_*/target_*) and per-point FK columns are NOT listed
-# here — _augment_index_valid_keys adds whichever are present, per-point-guarded
-# (so a per-event target_* is not subset). One source of truth for the schema
-# axes, instead of literal ∪ predicate with a hidden overlap.
+# Keys index_operator always carries through a point subsample (when present
+# and one row per point). Every other per-point key is found from the roles
+# contract by _augment_index_valid_keys, so this list is not a whitelist.
 _DEFAULT_INDEX_VALID_KEYS = [
     "coord", "color", "normal", "strength", "energy", "local_shape",
     "momentum",
     # JAXTPCDataset physics columns
     "track_ids", "group_ids", "pdg", "volume_id", "interaction_ids",
-    "ancestor_track_ids", "charge", "photons", "qs_fractions", "t0_us",
+    "ancestor_track_ids", "charge", "photons", "qs_fractions", "qs",
+    "in_window", "t0_us",
     "dx", "theta", "phi",
     "vertex",
 ]
 
 
-def _augment_index_valid_keys(data_dict):
-    """Append present schema/FK keys to ``index_valid_keys`` (D25).
+_SLICED_KINDS = ("point", "ref", "label")
 
-    Underscore-boundary prefix match on ``segment_*``/``instance_*``/
-    ``target_*`` plus the per-point FK columns. A key qualifies only if its
-    leading dim equals the point count — so per-event ``target_*`` (e.g. a
-    length-3 ``target_vertex``) is NOT point-subset.
+
+def _augment_index_valid_keys(data_dict):
+    """Add every per-point key of this part to ``index_valid_keys``.
+
+    The roles contract (``_roles``): a key not listed in ``_roles`` whose
+    leading dim equals the point count is a ``point`` key, one row per point;
+    ``ref`` and ``label`` keys are per point too. All of them are sliced with
+    the points. ``raw`` (immutable per-point COO), ``event`` (per-event, even if
+    its length happens to equal the point count), ``instance`` (a second
+    row-space) and edge keys are not (self-edges are remapped by
+    :func:`_remap_self_edges`). Nothing depends on a key's name, so a new
+    per-point column (e.g. hits ``plane_group``) needs no registration.
     """
+    from . import _roles as roles_mod
     coord = data_dict.get("coord")
     if coord is None or not hasattr(coord, "shape"):
         return
     n_points = coord.shape[0]
+    roles = data_dict.get("_roles") or {}
     valid = data_dict["index_valid_keys"]
     present = set(valid)
-    for k in list(data_dict.keys()):
-        if k in present or k == "index_valid_keys":
+    for k, v in data_dict.items():
+        if k in present or k in ("index_valid_keys", "_roles", "offset"):
             continue
-        is_schema = any(k == p or k.startswith(p + "_")
-                        for p in _INDEX_SCHEMA_PREFIXES)
-        if not (is_schema or k in _INDEX_PER_POINT_KEYS):
+        shape = getattr(v, "shape", None)
+        if not shape or shape[0] != n_points:
             continue
-        v = data_dict[k]
-        if getattr(v, "shape", None) and v.shape[0] == n_points:
+        kind = roles_mod.role_kind(roles[k]) if k in roles else "point"
+        if kind in _SLICED_KINDS and roles_mod.row_space(roles.get(k)) is None:
             valid.append(k)
             present.add(k)
+    # a listed key that is declared non-point, or is not one row per point,
+    # is not sliced either
+    data_dict["index_valid_keys"] = [
+        k for k in valid
+        if k not in data_dict
+        or (getattr(data_dict[k], "shape", None) and data_dict[k].shape[0] == n_points
+            and (k not in roles or (roles_mod.role_kind(roles[k]) in _SLICED_KINDS
+                                    and roles_mod.row_space(roles[k]) is None)))]
 
 
 def _valid_vertex_mask(data_dict):
@@ -84,13 +93,43 @@ def _valid_vertex_mask(data_dict):
     return ~(vertex == -1).all(axis=1)
 
 
-def _apply_to_v3_vertex(data_dict, transform):
-    """Co-transform a per-event/per-point ``vertex`` label with the geometric
-    op applied to ``coord`` (PILArNet v3 / panda). No-op when absent."""
+def _geometry_keys(data_dict, kind):
+    """Keys the part declares in ``_geometry`` as ``kind`` ('position' or
+    'direction'): positions in ``coord``'s frame that are not points (a
+    keypoint), and vectors (a keypoint's momentum)."""
+    return [k for k, v in (data_dict.get("_geometry") or {}).items()
+            if v == kind and k in data_dict]
+
+
+def _apply_to_v3_vertex(data_dict, transform, linear=None):
+    """Co-transform what lives in ``coord``'s frame with the geometric op
+    applied to ``coord``: a ``vertex`` label (PILArNet v3 / panda), every
+    ``_geometry`` position (``transform``) and every ``_geometry`` direction
+    (``linear``, the op's linear part; None leaves directions alone: a shift
+    does not turn a vector). NaN rows (no such point) stay NaN."""
     mask = _valid_vertex_mask(data_dict)
-    if mask is None or not mask.any():
-        return
-    data_dict["vertex"][mask] = transform(data_dict["vertex"][mask])
+    if mask is not None and mask.any():
+        data_dict["vertex"][mask] = transform(data_dict["vertex"][mask])
+    for k in _geometry_keys(data_dict, "position"):
+        v = np.asarray(data_dict[k])
+        if len(v):
+            data_dict[k] = np.asarray(transform(v.astype(np.float64))).astype(v.dtype)
+    if linear is not None:
+        for k in _geometry_keys(data_dict, "direction"):
+            v = np.asarray(data_dict[k])
+            if len(v):
+                data_dict[k] = np.asarray(linear(v.astype(np.float64))).astype(v.dtype)
+
+
+def _scale_direction(d, scale):
+    """A direction under ``coord *= scale``: it follows the stretched frame and
+    keeps its length (an anisotropic scale turns it; an isotropic one does
+    not)."""
+    n0 = np.linalg.norm(d, axis=-1, keepdims=True)
+    d2 = d * scale
+    n1 = np.linalg.norm(d2, axis=-1, keepdims=True)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(n1 > 0, d2 * n0 / n1, d)
 
 
 def _translate_axis(points, dim, value):
@@ -130,7 +169,8 @@ def _rotate_about_center(data_dict, rot_t, center=None):
         center = np.asarray(center)
         data_dict["coord"] = (data_dict["coord"] - center) @ rot_t.T + center
         _apply_to_v3_vertex(
-            data_dict, lambda v: (v - center) @ rot_t.T + center)
+            data_dict, lambda v: (v - center) @ rot_t.T + center,
+            linear=lambda d: d @ rot_t.T)
     if "normal" in data_dict:
         data_dict["normal"] = data_dict["normal"] @ rot_t.T
     return data_dict
@@ -166,14 +206,8 @@ def index_operator(data_dict, index, duplicate=False):
     # custom these keys by "Update" transform in config
     if "index_valid_keys" not in data_dict:
         data_dict["index_valid_keys"] = list(_DEFAULT_INDEX_VALID_KEYS)
-    # PILArNet v3 carries a per-point primary-particle flag alongside the
-    # cluster vertex; keep it aligned through subsampling/cropping.
-    if data_dict.get("revision") == "v3" and "is_primary" in data_dict \
-            and "is_primary" not in data_dict["index_valid_keys"]:
-        data_dict["index_valid_keys"].append("is_primary")
-    # plane_id (per-point sparse plane label) is carried via _INDEX_PER_POINT_KEYS;
-    # wire/time/value/plane_gid (dense-path scatter inputs) are intentionally not
-    # subset — densify consumes them as immutable raw COO.
+    # every per-point key of the part, by the roles contract (not by name);
+    # the dense-path raw COO lives in the nested 'raw' dict and is never sliced
     _augment_index_valid_keys(data_dict)
     # roles-aware edge remap (REDESIGN §4): a self-edge key indexes this part's rows,
     # so subsampling must DROP edges to removed rows and REINDEX, not slice. Makes
@@ -263,6 +297,12 @@ class Collect(object):
             self.parts_spec = None
             if offset_keys_dict is None:
                 offset_keys_dict = dict(offset="coord")
+            self.roles = dict(kwargs.pop('roles', {}))
+            bad = set(self.roles) - set([keys] if isinstance(keys, str) else keys)
+            if bad:
+                raise ValueError(f"Collect: roles for non-collected keys "
+                                 f"{sorted(bad)} — add them to keys= or drop "
+                                 f"the role.")
             self.keys = keys
             self.offset_keys = offset_keys_dict
             self.part = part
@@ -336,6 +376,21 @@ class Collect(object):
         else:
             source = data_dict[self.part] if self.part is not None else data_dict
             out = self._project(source, self.keys, self.offset_keys, self.kwargs)
+            # The bare form is one part with no prefix; it carries roles like
+            # the namespaced form, so collate (ids, refs, mixing) is the same.
+            # Collected keys are point rows unless the producer or roles= says
+            # otherwise; a producer's second-row-space offset loses the part
+            # prefix with everything else.
+            pfx = f'{self.part}_' if self.part is not None else ''
+            roles = {k: 'point' for k in out if k not in self.offset_keys}
+            for k, r in source.get('_roles', {}).items():
+                if k in out:
+                    ok = _row_space(r)
+                    if pfx and ok is not None and str(ok).startswith(pfx):
+                        r = tuple(r[:-1]) + (ok[len(pfx):],)
+                    roles[k] = r
+            roles.update(self.roles)
+            out['_roles'] = roles
         # G2: name/split are the cross-boundary identity carriers (content-
         # addressed seeding reads top-level ``batch['name']``) — pass them
         # through UNCONDITIONALLY, at the top level, for both forms.
@@ -398,7 +453,10 @@ class ToTensor(object):
         elif isinstance(data, np.ndarray) and np.issubdtype(data.dtype, np.floating):
             return torch.from_numpy(data).float()
         elif isinstance(data, Mapping):
-            result = {sub_key: self(item) for sub_key, item in data.items()}
+            # a part's metadata (its roles, its geometry declarations) is
+            # not data: it stays as declared
+            result = {sub_key: item if sub_key in ("_roles", "_geometry")
+                      else self(item) for sub_key, item in data.items()}
             return result
         elif isinstance(data, Sequence):
             result = [self(item) for item in data]
@@ -755,7 +813,8 @@ class RandomScale(object):
                 self.scale[0], self.scale[1], 3 if self.anisotropic else 1
             )
             data_dict["coord"] *= scale
-            _apply_to_v3_vertex(data_dict, lambda vertex: vertex * scale)
+            _apply_to_v3_vertex(data_dict, lambda vertex: vertex * scale,
+                                linear=lambda d: _scale_direction(d, scale))
         return data_dict
 
 
@@ -776,7 +835,8 @@ class RandomFlip(object):
             if random.random() < self.p:
                 data_dict["coord"][:, dim] = -data_dict["coord"][:, dim]
                 _apply_to_v3_vertex(
-                    data_dict, lambda v, d=dim: _negate_axis(v, d))
+                    data_dict, lambda v, d=dim: _negate_axis(v, d),
+                    linear=lambda v, d=dim: _negate_axis(v, d))
                 if "normal" in data_dict.keys():
                     data_dict["normal"][:, dim] = -data_dict["normal"][:, dim]
         return data_dict
@@ -963,10 +1023,95 @@ class ElasticDistortion(object):
     def __call__(self, data_dict):
         if "coord" in data_dict.keys() and self.distortion_params is not None:
             if random.random() < 0.95:
+                # positions in coord's frame (keypoints) move with the same
+                # field: distort them together with the points
+                pos = [(k, np.isfinite(np.asarray(data_dict[k])).all(axis=1))
+                       for k in _geometry_keys(data_dict, "position")]
+                n = len(data_dict["coord"])
+                pts = np.concatenate([data_dict["coord"]] + [
+                    np.asarray(data_dict[k])[m].astype(data_dict["coord"].dtype)
+                    for k, m in pos])
                 for granularity, magnitude in self.distortion_params:
-                    data_dict["coord"] = self.elastic_distortion(
-                        data_dict["coord"], granularity, magnitude
-                    )
+                    pts = self.elastic_distortion(pts, granularity, magnitude)
+                data_dict["coord"] = pts[:n]
+                o = n
+                for k, m in pos:
+                    v = np.array(data_dict[k])
+                    v[m] = pts[o:o + int(m.sum())]
+                    data_dict[k] = v
+                    o += int(m.sum())
+        return data_dict
+
+
+@TRANSFORMS.register_module()
+class Voxelize(object):
+    """Voxelize 3D points (step deposits) on a fixed grid, keeping every point:
+    one row per occupied cell, as pysupera builds its voxels (``torchdata``).
+
+    - ``coord``: the cell centre, ``(floor((x - origin) / grid_size) + 0.5) *
+      grid_size + origin``; ``grid_coord`` the cell index (``return_grid_coord``).
+    - ``energy`` (and the other ``sum_keys`` present): summed over the cell.
+    - every other per-point key (labels, ``group``, ...): the cell's winning
+      point, pysupera's rule: highest class priority track > shower > delta >
+      michel > le > unlabelled (from ``segment_motif``), then earliest
+      ``time_key``.
+
+    pysupera's grid: ``grid_size=3`` (mm), ``origin=-2160`` (mm). Use
+    ``Apply(on='step', ...)``, before any coordinate normalisation.
+    """
+
+    # segment_motif (shower 0, track 1, michel 2, delta 3, le 4) -> pysupera
+    # priority rank (track 0, shower 1, delta 2, michel 3, le 4); unlabelled 5
+    _RANK_OF_MOTIF = np.array([1, 0, 3, 2, 4])
+
+    def __init__(self, grid_size=3.0, origin=-2160.0, sum_keys=("energy",),
+                 time_key="t0_us", class_key="segment_motif", return_grid_coord=True):
+        self.grid_size = grid_size
+        self.origin = origin
+        self.sum_keys = tuple(sum_keys)
+        self.time_key = time_key
+        self.class_key = class_key
+        self.return_grid_coord = return_grid_coord
+
+    def __call__(self, data_dict):
+        coord = np.asarray(data_dict["coord"], np.float64)
+        n, dim = coord.shape
+        size = np.broadcast_to(np.asarray(self.grid_size, np.float64), (dim,))
+        org = np.broadcast_to(np.asarray(self.origin, np.float64), (dim,))
+        cell = np.floor((coord - org) / size).astype(np.int64)
+        if n == 0:
+            if self.return_grid_coord:
+                data_dict["grid_coord"] = cell
+            return data_dict
+        _, inv = np.unique(cell, axis=0, return_inverse=True)
+        inv = inv.ravel()
+        n_vox = int(inv.max()) + 1
+        if self.class_key in data_dict:
+            m = np.asarray(data_dict[self.class_key]).ravel()
+            ok = (m >= 0) & (m < len(self._RANK_OF_MOTIF))
+            rank = np.where(ok, self._RANK_OF_MOTIF[np.clip(m, 0, len(self._RANK_OF_MOTIF) - 1)],
+                            len(self._RANK_OF_MOTIF))
+        else:
+            rank = np.zeros(n, np.int64)
+        t = (np.asarray(data_dict[self.time_key], np.float64).ravel()
+             if self.time_key in data_dict else np.zeros(n))
+        order = np.lexsort((t, rank, inv))
+        sorted_inv = inv[order]
+        winner = order[np.r_[True, sorted_inv[1:] != sorted_inv[:-1]]]   # cell k -> its winner
+        sums = {}
+        for k in self.sum_keys:
+            if k in data_dict and len(data_dict[k]) == n:
+                v = np.asarray(data_dict[k])
+                sums[k] = np.bincount(inv, weights=v.reshape(n).astype(np.float64),
+                                      minlength=n_vox).astype(v.dtype).reshape((n_vox,) + v.shape[1:])
+        data_dict = index_operator(data_dict, winner)       # every per-point key -> the winner's
+        for k, v in sums.items():
+            data_dict[k] = v
+        data_dict["coord"] = ((cell[winner] + 0.5) * size + org).astype(np.float32)
+        if self.return_grid_coord:
+            data_dict["grid_coord"] = cell[winner]
+            if "grid_coord" not in data_dict["index_valid_keys"]:
+                data_dict["index_valid_keys"].append("grid_coord")
         return data_dict
 
 
@@ -1218,7 +1363,9 @@ class HardExampleCrop(object):
         attempts=5,
         fallback="none",  # random | center | none
         p=0.5,
+        segment_key="segment",  # e.g. "segment_motif" (named labels)
     ):
+        self.segment_key = segment_key
         self.point_max = point_max
         self.sample_rate = sample_rate
         self.hard_labels = tuple(hard_labels)
@@ -1241,7 +1388,7 @@ class HardExampleCrop(object):
             return data_dict
 
         coord = data_dict["coord"]
-        segment = data_dict.get("segment", None)
+        segment = data_dict.get(self.segment_key, None)
 
         if segment is not None:
             seg = segment.reshape(-1)
@@ -1390,15 +1537,22 @@ class Compose(object):
 
     Dict and callable entries may be mixed in the same list.
 
-    A transform declares its ``scope`` (default ``'sample'``): ``'sample'`` sees
-    one event and is a pre-collate ``map``; ``'batch'`` needs the collated set
-    (offset, cross-event) and is post-collate only. ``Compose`` is the pre-collate
-    site, so a ``scope='batch'`` entry is rejected here — place it in the
-    post-collate stage list (see :mod:`pimm_data.batch_transforms`) instead.
+    A transform declares its ``scope`` (default ``'sample'``): ``'sample'``
+    sees one event (before collate), ``'batch'`` needs the collated batch
+    (offsets, several events, the device: ``ToDevice``, ``Mix3D``), ``'any'``
+    dispatches on its input and runs at either (``Densify``). ``stage`` is
+    where this ``Compose`` runs, ``'sample'`` or ``'batch'``, and an entry
+    whose scope cannot run there is rejected when it is built. A plain
+    callable after ``Collect`` must say ``scope = 'batch'`` (or ``'any'``).
     """
 
-    def __init__(self, cfg=None):
+    STAGES = ('sample', 'batch')
+
+    def __init__(self, cfg=None, stage='sample'):
+        if stage not in self.STAGES:
+            raise ValueError(f"Compose: stage={stage!r}, use {self.STAGES}")
         self.cfg = cfg if cfg is not None else []
+        self.stage = stage
         self.transforms = []
         for t_cfg in self.cfg:
             if isinstance(t_cfg, dict):
@@ -1409,16 +1563,39 @@ class Compose(object):
                 raise TypeError(
                     "Compose entries must be dict (registry config) or callable, "
                     f"got {type(t_cfg).__name__}")
-            # fence: a scope='batch' transform reads the collated set; it cannot
-            # run per-event in the worker. Catch the misplacement at build time.
-            if getattr(t, 'scope', 'sample') == 'batch':
+            scope = getattr(t, 'scope', 'sample')
+            if scope not in ('sample', 'batch', 'any'):
+                raise ValueError(f"{type(t).__name__}: scope={scope!r}, use "
+                                 "'sample', 'batch' or 'any'")
+            if scope == 'batch' and stage == 'sample':
                 raise ValueError(
-                    f"{type(t).__name__} is scope='batch' (needs the collated "
-                    "set) and cannot run pre-collate in Compose; place it in the "
-                    "post-collate stage list (apply_batch_transforms).")
+                    f"{type(t).__name__} is scope='batch' (it needs the "
+                    "collated batch) and cannot run per event; place it after "
+                    "the terminal Collect.")
+            if scope == 'sample' and stage == 'batch':
+                raise ValueError(
+                    f"{type(t).__name__} is scope='sample' (one event) and "
+                    "cannot run on the collated batch; place it before the "
+                    "terminal Collect, or give it scope='batch' / 'any'.")
             self.transforms.append(t)
 
     def __call__(self, data_dict):
         for t in self.transforms:
             data_dict = t(data_dict)
         return data_dict
+
+
+def split_pipeline(transform):
+    """One transform list -> ``(head, tail)``, cut after the terminal
+    ``Collect``: ``head`` runs per event in the DataLoader workers,
+    ``tail`` (None when nothing follows ``Collect``) on each collated batch
+    in the main process — :class:`pimm_data.loader.EventLoader` runs it.
+    Without a ``Collect`` everything is the head. Each part is checked for
+    entries that cannot run there (see :class:`Compose`)."""
+    specs = list(transform or [])
+    idxs = [i for i, t in enumerate(specs)
+            if (t.get('type') == 'Collect' if isinstance(t, dict)
+                else isinstance(t, Collect))]
+    cut = idxs[-1] + 1 if idxs else len(specs)
+    head, tail = specs[:cut], specs[cut:]
+    return Compose(head), (Compose(tail, stage='batch') if tail else None)

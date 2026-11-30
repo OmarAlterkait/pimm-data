@@ -1,30 +1,53 @@
 """
-JAXTPCLablReader — reads per-volume track_id → label lookup tables.
+JAXTPCLablReader — reads pysupera's labels (``docs/LABELS.md``).
 
-The labl file stores a mapping from track_id to labels (particle, cluster,
-interaction) per volume. This is used for:
-  - 3D tasks: deposit's track_id → look up label directly
-  - 2D tasks: pixel → group_id → group_to_track → track_id → look up label
+A ``labl`` file is written by :mod:`pimm_data.supera_labl` from pysupera's
+output and pairs with a JAXTPC task's hits file entry for entry. Each event
+is read whole, as nested tables::
 
-Output: a dict of numpy arrays per volume, keyed ``labl_v{N}_{col}`` where
-``col`` is each dataset present in the labl file, e.g.:
-    labl_v0_track_ids:        (T,) int32  — unique track IDs (primary key)
-    labl_v0_track_pdg:        (T,) int32  — PDG code per track
-    labl_v0_track_cluster:    (T,) int32  — cluster ID per track
-    labl_v0_track_interaction:(T,) int32  — interaction ID per track
-    labl_v0_track_ancestor:   (T,) int32  — ancestor track per track
-    labl_v0_deposit_to_track: (N_v,) int32 — per-deposit FK into track_ids
-(Exact columns depend on the labl writer / the reader's ``label_keys``.)
+    {'particle': {col: (P,…)}, 'interaction': {col: (I,…)},
+     'track': {'id': (T,)},
+     'v{N}': {'group_to_track': (G_v,), 'group_fragment': (G_v,),
+              ['deposit_in_window': (N_v,)], ['deposit_to_group': (N_v,)],
+              ['plane_<name>': {['group': (G_plane,)] (plane id -> volume group),
+                                ['on_sensor': (E,) bool],
+                                ['override_index', 'override_fragment',
+                                 'override_instance': (K,)]}]}}
+
+It also reads pysupera's own label file (production v1, root attr
+``layout='label'``), the public truth: ``particles``, ``interactions`` and
+per volume ``fragment_id`` / ``is_le`` per group. Its ids are row positions
+(checked: ``id`` is the row); the reader gives the tables the names above
+(``frag_id`` -> ``fragment``, ``inst_id`` -> ``instance``, ...) and each
+volume ``group_fragment`` (``fragment_id``; group g, 1-based in hits and
+step_deposit, is row g-1). There is no ``track`` table and no
+``group_to_track``: a step carries its own ``track_id``. ``layout`` says
+which file it was: ``'labl'`` or ``'label'``.
 """
 
-import numpy as np
 import h5py
+import numpy as np
 
+# pysupera's label columns -> labl's (the rest keep their names)
+LABEL_RENAME = {
+    'frag_id': 'fragment', 'inst_id': 'instance',
+    'frag_inst_id': 'fragment_instance', 'frag_parent_id': 'fragment_parent',
+    'inst_parent_id': 'instance_parent', 'parent_id': 'parent',
+    'ancestor_id': 'ancestor', 'interaction_id': 'interaction',
+    'frag_sem_type': 'fragment_sem_type', 'inst_sem_type': 'instance_sem_type',
+    'frag_merge_count': 'fragment_merge_count',
+    'inst_merge_count': 'instance_merge_count',
+}
+_ROW_IDS = ('fragment', 'instance', 'fragment_instance', 'fragment_parent',
+            'instance_parent', 'parent', 'ancestor')
+
+from .._shard_meta import read_shard_meta
+from ..supera_labl import LABL_FORMAT
 from ._base import ShardReaderBase
 
 
 class JAXTPCLablReader(ShardReaderBase):
-    """Reads per-volume track_id → label lookup tables.
+    """Reads ``labl`` files.
 
     Parameters
     ----------
@@ -34,50 +57,90 @@ class JAXTPCLablReader(ShardReaderBase):
         Split name.
     dataset_name : str
         File prefix (e.g., 'sim' matches 'sim_labl_0000.h5').
-    label_keys : list of str or None
-        Which label datasets to load (default: all available).
     """
 
     _MODALITY = 'labl'
 
     def __init__(self, data_root, split='train', dataset_name='sim',
-                 label_keys=None):
+                 files=None):
         self.data_root = data_root
+        self.files = files
         self.split = split
         self.dataset_name = dataset_name
-        self.label_keys = label_keys
         self._init_shards()
+        layouts = set()
+        for path in self.h5_files:
+            fmt = str(read_shard_meta(path)['config_attrs'].get(
+                'labl_format', ''))
+            if fmt == LABL_FORMAT:
+                layouts.add('labl')
+                continue
+            with h5py.File(path, 'r') as f:
+                lay = f.attrs.get('layout', b'')
+            lay = lay.decode() if isinstance(lay, bytes) else str(lay)
+            if lay != 'label':
+                raise ValueError(
+                    f"{path}: labl_format={fmt!r}, layout={lay!r}; this reader "
+                    f"reads {LABL_FORMAT!r} (pimm_data.supera_labl) or "
+                    "pysupera's layout='label'.")
+            layouts.add('label')
+        if len(layouts) > 1:
+            raise ValueError("labl: a mix of labl and pysupera label files")
+        self.layout = layouts.pop() if layouts else 'labl'
 
     def read_event(self, idx):
-        """Read one event's per-volume label lookup tables.
-
-        Returns dict with keys like:
-            labl_v0_track_ids:   (T,) int32
-            labl_v0_particle:    (T,) int32
-            labl_v0_cluster:     (T,) int32
-            labl_v0_interaction: (T,) int32
-        """
+        """The whole event, nested; nothing is cast or filtered (the tables
+        are small, and their dtypes are the writer's)."""
         f, event_key = self._locate_event(idx)
-        evt = f[event_key]
-
-        data_dict = {}
-        for vol_key in evt:
-            vol = evt[vol_key]
-            if not isinstance(vol, h5py.Group):
+        if self.layout == 'label':
+            return _read_label(f[event_key])
+        out = {}
+        for k, g in f[event_key].items():
+            if not isinstance(g, h5py.Group):
                 continue
-            if 'track_ids' not in vol:
-                continue
+            name = f'v{k[len("volume_"):]}' if k.startswith('volume_') else k
+            out[name] = {c: (_plane(d) if isinstance(d, h5py.Group) else d[()])
+                         for c, d in g.items()}
+        return out
 
-            vol_idx = vol_key.replace('volume_', '')
-            prefix = f'labl_v{vol_idx}'
 
-            data_dict[f'{prefix}_track_ids'] = vol['track_ids'][:].astype(np.int32)
+def _plane(g):
+    """A ``plane_<name>`` group: per-hit label corrections (on_sensor is
+    stored as packed bits with its length in attr ``n``)."""
+    out = {}
+    for c, d in g.items():
+        if c == 'on_sensor':
+            out[c] = np.unpackbits(d[()], count=int(d.attrs['n'])).astype(bool)
+        else:
+            out[c] = d[()]
+    return out
 
-            for lk in vol:
-                if lk == 'track_ids':
-                    continue
-                if self.label_keys is not None and lk not in self.label_keys:
-                    continue
-                data_dict[f'{prefix}_{lk}'] = vol[lk][:].astype(np.int32)
 
-        return data_dict
+def _read_label(evt):
+    """One event of pysupera's label file, in labl's names."""
+    p = {LABEL_RENAME.get(c, c): d[()] for c, d in evt['particles'].items()}
+    n = len(p['parent'])
+    if 'id' in p:
+        if not np.array_equal(p.pop('id'), np.arange(n)):
+            raise ValueError(f"{evt.name}: particles/id is not the row index")
+    for c in _ROW_IDS:
+        if c in p and len(p[c]) and (p[c].min() < -1 or p[c].max() >= n):
+            raise ValueError(f"{evt.name}: particles {c} outside the {n} rows")
+    inter = {c: d[()] for c, d in evt['interactions'].items()}
+    if 'interaction_id' in inter:
+        if not np.array_equal(inter.pop('interaction_id'),
+                              np.arange(len(inter['x']))):
+            raise ValueError(f"{evt.name}: interactions/interaction_id is "
+                             "not the row index")
+    if 'reaction' in inter:
+        inter['reaction'] = np.array(
+            [r.decode() if isinstance(r, bytes) else str(r)
+             for r in inter['reaction']])
+    out = {'particle': p, 'interaction': inter}
+    for k, g in evt.items():
+        if k.startswith('volume_') and isinstance(g, h5py.Group):
+            gf = g['fragment_id'][()].astype(np.int32)
+            if len(gf) and (gf.min() < -1 or gf.max() >= n):
+                raise ValueError(f"{g.name}: fragment_id outside the {n} rows")
+            out[f'v{k[len("volume_"):]}'] = {'group_fragment': gf}
+    return out
