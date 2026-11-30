@@ -13,6 +13,15 @@ Also loads per-volume ``group_to_track``, ``deposit_to_group``, and
 ``qs_fractions`` lookup tables (same shape for both readouts).
 
 All decoding is fully vectorized (no Python loops over groups).
+
+Format 3 (production v1) stores per plane ``group_ids`` (1-based, the ids
+``step_deposit`` and the label use), ``group_sizes``, per group
+``group_center_<c>`` (the coordinate of its largest-|q| cell) and per cell
+``offset_<c>`` (int8, or int16 when an offset does not fit) and ``charge``
+(int32, in units of the dataset attr ``scale_factor`` = threshold / 16;
+signed). The reader returns the same columns as for format 2, with
+``group_id`` 0-based (volume-local, as format 2's) and ``charge`` in the
+file's unit (dataset attr ``units``: wire ``'electron'``).
 """
 
 import numpy as np
@@ -66,12 +75,34 @@ class JAXTPCHitsReader(JAXTPCReadoutReader):
                         pg = vol[pk]
                         if not isinstance(pg, h5py.Group):
                             continue
-                        if 'center_py' in pg or 'delta_py' in pg:
+                        if 'center_py' in pg or 'delta_py' in pg \
+                                or 'group_center_py' in pg:
                             return 'pixel'
-                        if 'center_wires' in pg or 'delta_wires' in pg:
+                        if 'center_wires' in pg or 'delta_wires' in pg \
+                                or 'group_center_wire' in pg:
                             return 'wire'
                 break
         return None
+
+    @staticmethod
+    def _decode_plane_v3(g, coords):
+        """Format 3: cell = repeat(group_center, group_sizes) + offset;
+        charge = charge * scale_factor. Returns ``(*coords, group_id,
+        charge)``, group ids 0-based."""
+        sizes = g['group_sizes'][:].astype(np.int64)
+        out = []
+        for c in coords:
+            a = np.repeat(g[f'group_center_{c}'][:].astype(np.int32), sizes)
+            a += g[f'offset_{c}'][:]
+            out.append(a)
+        gids = np.repeat(g['group_ids'][:].astype(np.int32) - 1, sizes)
+        ch = g['charge']
+        charge = ch[:].astype(np.float32)
+        charge *= np.float32(ch.attrs.get('scale_factor', 1.0))
+        if len(charge) != int(sizes.sum()):
+            raise ValueError(f'{g.name}: {len(charge)} cells, group_sizes '
+                             f'sum to {int(sizes.sum())}')
+        return (*out, gids, charge)
 
     @staticmethod
     def _decode_plane_wire(g):
@@ -213,7 +244,15 @@ class JAXTPCHitsReader(JAXTPCReadoutReader):
                 prefix = f'hits.{plane_label}'
                 # the plane's group count: a labl plane map must cover exactly it
                 data_dict[f'n_groups_plane:{plane_label}'] = len(pg['group_ids'])
-                if self.readout_type == 'pixel':
+                if 'offset_time' in pg:
+                    cols = (('py', 'pz') if self.readout_type == 'pixel'
+                            else ('wire',)) + ('time',)
+                    dec = self._decode_plane_v3(pg, cols)
+                    for c, a in zip(cols, dec):
+                        data_dict[f'{prefix}.{c}'] = a
+                    data_dict[f'{prefix}.group_id'] = dec[-2]
+                    data_dict[f'{prefix}.charge'] = dec[-1]
+                elif self.readout_type == 'pixel':
                     py, pz, times, gids, charges = self._decode_plane_pixel(pg)
                     data_dict[f'{prefix}.py'] = py
                     data_dict[f'{prefix}.pz'] = pz

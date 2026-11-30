@@ -14,9 +14,16 @@ kind                point
 ``vertex``          the interaction vertex (``interaction`` x, y, z,
                     time: generator truth; a neutral-led interaction has
                     no charge there)
-``fragment_first``  / ``fragment_last``: the same per fragment, once the
-                    labels carry them (pysupera does not write them yet)
+``fragment_first``  / ``fragment_last``: the same per fragment
+                    (pysupera's label file, production v1, onward)
 ==================  ===================================================
+
+Fragment points: pysupera stores one first / last point per row. A row that
+heads an instance holds the instance's; every other fragment row its own.
+So a fragment that heads an instance has its own point only when the
+instance has no other non-LE fragment (then the two are the same steps);
+otherwise it has no fragment keypoint. labl files made before production v1
+hold points on instance rows only, and ``fragment_*`` raises on them.
 
 Keypoints are never computed from deposits: step times are float16 and its
 rows are in position order, so pysupera's own choice of the first / last
@@ -32,8 +39,12 @@ Rows (one per keypoint), in the part that hosts them:
                      transforms move it with ``coord``)
 ``keypoint_t0_us``   (K, 1) time, us (step's ``t0_us`` unit)
 ``keypoint_kind``    (K, 1) index into :data:`KINDS`
-``keypoint_particle`` (K, 1) the particle row (-1 for a vertex); the same id
-                     as the points' ``instance_particle``
+``keypoint_particle`` (K, 1) the particle (instance) row (-1 for a vertex;
+                     a fragment's instance for a fragment point); the same
+                     id as the points' ``instance_particle``
+``keypoint_fragment`` (K, 1) the fragment row of a fragment point (-1
+                     otherwise); the same id as the points'
+                     ``instance_fragment``
 ``keypoint_interaction`` (K, 1) the interaction row; the same id as the
                      points' ``instance_interaction``
 ``keypoint_mom``     (K, 3) momentum at that point, MeV/c (NaN for a vertex;
@@ -78,21 +89,29 @@ def expand(keypoints):
     return tuple(dict.fromkeys(out))
 
 
-def _object_points(part, which, level, le_is_stuff):
+def _object_points(part, which, level, le_is_stuff, fragment_points=False):
     """Rows, positions (n, 4: x, y, z, t ns) and momenta of one level's
     ``which`` ('first' / 'last') keypoints."""
-    pos_col = f'{which}_pos' if level == 'particle' else f'fragment_{which}_pos'
-    mom_col = f'{which}_mom' if level == 'particle' else f'fragment_{which}_mom'
-    if pos_col not in part:
+    if level == 'fragment' and not fragment_points:
         raise ValueError(
-            f"keypoint {level}_{which}: the labels have no {pos_col!r} "
-            "(pysupera writes first / last points for particles only, so far)")
-    pos = np.asarray(part[pos_col], np.float64)
-    mom = np.asarray(part[mom_col], np.float64) if mom_col in part \
-        else np.full_like(pos, np.nan)
+            f"keypoint fragment_{which}: these labels hold first / last points "
+            "on instance rows only (labl before production v1); fragment "
+            "points come with pysupera's label file")
+    pos = np.asarray(part[f'{which}_pos'], np.float64)
+    mom = np.asarray(part[f'{which}_mom'], np.float64) \
+        if f'{which}_mom' in part else np.full_like(pos, np.nan)
     rows = np.arange(len(pos))
     own = np.asarray(part['instance' if level == 'particle' else 'fragment'])
     sel = (own == rows) & np.isfinite(pos[:, :3]).all(axis=1)
+    if level == 'fragment' and len(rows):
+        # an instance head holds its instance's point: its own only when the
+        # instance has no other non-LE fragment
+        fi = np.asarray(part['fragment_instance'])
+        nonle = (own == rows) & (np.asarray(part['fragment_sem_type'])
+                                 != _resolve.SEM_LE) & (fi >= 0)
+        n_frag = np.bincount(fi[nonle], minlength=len(rows))
+        head = np.asarray(part['instance']) == rows
+        sel &= ~(head & (n_frag > 1))
     if le_is_stuff:
         # an LE object has no id on the points (stuff): no keypoint either
         sel &= (np.asarray(part['pid']) != _resolve.PID_NAMES.index('le')) \
@@ -101,11 +120,13 @@ def _object_points(part, which, level, le_is_stuff):
     return r, pos[r], mom[r, :3]
 
 
-def build(data, kinds, le_is_stuff=True):
+def build(data, kinds, le_is_stuff=True, fragment_points=False):
     """The keypoint columns (see the module docstring) of one event, from its
-    ``particle`` / ``interaction`` tables. Empty (K = 0) without them."""
+    ``particle`` / ``interaction`` tables. Empty (K = 0) without them.
+    ``fragment_points``: the labels hold fragment rows' own points
+    (pysupera's label file)."""
     part, inter = data.get('particle'), data.get('interaction')
-    pos, t, kind, prt, itr, mom = [], [], [], [], [], []
+    pos, t, kind, prt, frg, itr, mom = [], [], [], [], [], [], []
     if part is not None:
         _resolve.add_vocabulary(data)
         p_inter = np.asarray(part['interaction'])
@@ -113,11 +134,17 @@ def build(data, kinds, le_is_stuff=True):
             if k == 'vertex':
                 continue
             level, which = k.split('_')
-            r, p, m = _object_points(part, which, level, le_is_stuff)
+            r, p, m = _object_points(part, which, level, le_is_stuff,
+                                     fragment_points)
             pos.append(p[:, :3])
             t.append(p[:, 3] / 1000.0)
             kind.append(np.full(len(r), KINDS.index(k)))
-            prt.append(r)
+            if level == 'fragment':
+                prt.append(np.asarray(part['fragment_instance'])[r])
+                frg.append(r)
+            else:
+                prt.append(r)
+                frg.append(np.full(len(r), -1))
             itr.append(p_inter[r] if len(p_inter) else r)
             mom.append(m)
     if 'vertex' in kinds and inter is not None and 'x' in inter:
@@ -126,6 +153,7 @@ def build(data, kinds, le_is_stuff=True):
         t.append(np.asarray(inter['time'], np.float64) / 1000.0)
         kind.append(np.full(n, KINDS.index('vertex')))
         prt.append(np.full(n, -1))
+        frg.append(np.full(n, -1))
         itr.append(np.arange(n))
         mom.append(np.full((n, 3), np.nan))
     cat = lambda xs, shape, dt: (np.concatenate(xs).reshape(shape).astype(dt)
@@ -135,6 +163,7 @@ def build(data, kinds, le_is_stuff=True):
         'keypoint_t0_us': cat(t, (-1, 1), np.float32),
         'keypoint_kind': cat(kind, (-1, 1), np.int32),
         'keypoint_particle': cat(prt, (-1, 1), np.int32),
+        'keypoint_fragment': cat(frg, (-1, 1), np.int32),
         'keypoint_interaction': cat(itr, (-1, 1), np.int32),
         'keypoint_mom': cat(mom, (-1, 3), np.float32),
     }
@@ -147,6 +176,7 @@ def attach(data, cols, host):
         sub = {k[len('keypoint_'):] if k != 'keypoint' else 'coord': v
                for k, v in cols.items()}
         sub['_roles'] = {'particle': ('label', 'instance_particle', None),
+                         'fragment': ('label', 'instance_fragment', None),
                          'interaction': ('label', 'instance_interaction', None)}
         sub['_geometry'] = {'mom': 'direction'}
         data['keypoint'] = sub
@@ -158,6 +188,7 @@ def attach(data, cols, host):
     for k in ('keypoint', 'keypoint_t0_us', 'keypoint_kind', 'keypoint_mom'):
         roles[k] = ('instance', ok)
     roles['keypoint_particle'] = ('label', 'instance_particle', ok)
+    roles['keypoint_fragment'] = ('label', 'instance_fragment', ok)
     roles['keypoint_interaction'] = ('label', 'instance_interaction', ok)
     geo = sub.setdefault('_geometry', {})
     geo.update(keypoint='position', keypoint_mom='direction')
