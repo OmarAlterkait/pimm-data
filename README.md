@@ -31,13 +31,18 @@ revision: the API still changes between minor versions.
 ### Load a JAXTPC dataset
 
 ```python
-from pimm_data import JAXTPCDataset
+from pimm_data import JAXTPCDataset, production_files
 
-ds = JAXTPCDataset(data_root="/path/to/jaxtpc_data", split="", modalities=("step",),
+root = "/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data"
+ds = JAXTPCDataset(data_root=root, files=production_files(root, "wire"),
+                   modalities=("step", "hits"),
                    labels=("segment_motif", "instance_fragment"))
 sample = ds.get_data(0)          # numpy arrays, no transforms
-print(sample["step"].keys())     # coord, energy, group, segment_motif, instance_fragment, ...
+print(sample["step"].keys())     # coord, energy, track_id, group, in_window, segment_motif, ...
 ```
+
+The doraemon production (dprod: edep-sim, JAXTPC, pysupera): `docs/PRODUCTION_V1.md`,
+runnable examples in `examples/doraemon/`.
 
 ### Load a LUCiD dataset
 

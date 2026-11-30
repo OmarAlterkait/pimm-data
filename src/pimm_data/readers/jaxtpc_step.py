@@ -63,6 +63,57 @@ class JAXTPCStepReader(ShardReaderBase):
         self.volume = volume
         self._init_shards()
         self.layout = self._detect_layout()
+        self._by_event_id = None
+
+    def read_event_id(self, event_id):
+        """edep-sim's step of campaign event ``event_id``.
+
+        A production JAXTPC / pysupera task merges several edep-sim jobs (dprod
+        ``merge``), so one task's entries live in several step files and the
+        step files do not pair with the task's by name. ``/dprod/events``
+        names every entry's ``event_id``; this finds it in whichever step file
+        holds it."""
+        fi, num = self.locate_event_id(event_id)
+        self._ensure_open()
+        return self._read_edepsim(
+            self._h5data[fi][self._key_fmt(fi).format(num)])
+
+    def locate_event_id(self, event_id):
+        """``event_id`` -> ``(file_idx, event_num)``; KeyError if no step
+        file holds it."""
+        if self._by_event_id is None:
+            self._by_event_id = self._index_event_ids()
+        try:
+            return self._by_event_id[int(event_id)]
+        except KeyError:
+            raise KeyError(f'event_id {int(event_id)}: in no step file of '
+                           f'{len(self.h5_files)}') from None
+
+    def has_event_ids(self, event_ids):
+        """Boolean mask: which ``event_ids`` some step file holds."""
+        if self._by_event_id is None:
+            self._by_event_id = self._index_event_ids()
+        return np.array([int(e) in self._by_event_id for e in event_ids], bool)
+
+    def _index_event_ids(self):
+        out = {}
+        for fi, events in enumerate(self.indices):
+            if not len(events):
+                continue
+            ids = self._shard_meta(fi).get('event_ids')
+            if ids is None:
+                raise ValueError(f'{self.h5_files[fi]}: no /dprod/events '
+                                 'event_id; edep-sim steps are found by it')
+            for num in events:
+                e = int(ids[num])
+                if e < 0:
+                    continue
+                if e in out:
+                    raise ValueError(
+                        f'event_id {e} is in two step files: '
+                        f'{self.h5_files[out[e][0]]} and {self.h5_files[fi]}')
+                out[e] = (fi, int(num))
+        return out
 
     def _detect_layout(self):
         """``'edepsim'`` (edep-sim's flat step file: steps carry their own

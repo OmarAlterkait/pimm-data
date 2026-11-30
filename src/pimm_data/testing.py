@@ -36,6 +36,7 @@ Both functions are idempotent given the same seed.
 
 from __future__ import annotations
 
+import contextlib
 import os
 
 import h5py
@@ -1239,40 +1240,40 @@ PRODUCTION_THRESHOLD = 10.0
 
 
 def make_production_sample(outdir, readout_type='wire', n_events=3, n_files=2,
-                           seed=0, **kw):
+                           seed=0, merge=1, **kw):
     """The format-2 sample (:func:`make_jaxtpc_sample`, under
     ``{outdir}/_format2``) laid out as a dprod production v1 campaign under
     ``{outdir}/data`` (:func:`to_production`). Returns ``(data_root,
-    format2_root)``; shard ``i`` is task ``j000000-{i:06d}``."""
+    format2_root)``. Shard ``i`` is the task of edep-sim jobs ``i*merge`` to
+    ``i*merge + merge-1`` (dprod's ``merge``), each job its own step file."""
     src = make_jaxtpc_sample(os.path.join(outdir, '_format2'), n_events=n_events,
                              n_files=n_files, readout_type=readout_type,
                              seed=seed, **kw)
     data = os.path.join(outdir, 'data')
     for i in range(n_files):
-        to_production(src, data, i, readout_type, seed=seed + i)
+        to_production(src, data, i, readout_type, seed=seed + i, merge=merge)
     return data, src
 
 
-def _prod_task(i):
-    return f'j000000-{i:06d}'
+def _prod_task(i, merge=1):
+    return f'j{i * merge:06d}-{i * merge + merge - 1:06d}'
 
 
-def _write_dprod(f, entries_src, n):
+def _write_dprod(f, ids, job_id, job_event):
     ev = f.create_group('dprod/events')
     ev.attrs['order'] = 'sorted'
-    ids = [int(entries_src[i].attrs['event_id']) for i in range(n)]
     ev.create_dataset('event_id', data=np.array(ids, np.int64))
-    ev.create_dataset('job_id', data=np.zeros(n, np.int64))
-    ev.create_dataset('job_event', data=np.arange(n, dtype=np.int64))
+    ev.create_dataset('job_id', data=np.array(job_id, np.int64))
+    ev.create_dataset('job_event', data=np.array(job_event, np.int64))
     out = []
-    for i, eid in enumerate(ids):
+    for i, (eid, jid, je) in enumerate(zip(ids, job_id, job_event)):
         g = f.create_group(f'entry_{i:06d}')
-        g.attrs.update(event_id=eid, job_id=0, job_event=i)
+        g.attrs.update(event_id=int(eid), job_id=int(jid), job_event=int(je))
         out.append(g)
     return out
 
 
-def to_production(src, data, i, readout_type='wire', seed=0):
+def to_production(src, data, i, readout_type='wire', seed=0, merge=1):
     """Shard ``i`` of a format-2 sample as production v1 files.
 
     Per entry and volume, the steps are the format-2 deposits sorted by group
@@ -1284,12 +1285,14 @@ def to_production(src, data, i, readout_type='wire', seed=0):
     keep the format-2 cells in order (groups without cells dropped), in
     format 3's encoding. The label is the ``labl`` in pysupera's names, ids =
     rows, with no first / last point on rows that are neither a fragment
-    nor an instance. The sensor file is the format-2 one."""
+    nor an instance. The sensor file is the format-2 one. The task holds
+    ``merge`` edep-sim jobs, the entries split between them in order; each
+    job's steps are its own file."""
     from .readers.jaxtpc_hits import JAXTPCHitsReader
     from .readers.jaxtpc_labl import LABEL_RENAME
     import shutil
     rng = np.random.default_rng(seed)
-    ro, task = readout_type, _prod_task(i)
+    ro, task = readout_type, _prod_task(i, merge)
     j = os.path.join
     sim = j(data, f'jaxtpc_{ro}', 'j000000', f'jaxtpc_{ro}_{task}')
     sup = j(data, f'supera_{ro}', 'j000000', f'supera_{ro}_{task}')
@@ -1302,18 +1305,26 @@ def to_production(src, data, i, readout_type='wire', seed=0):
     coords = ('py', 'pz', 'time') if ro == 'pixel' else ('wire', 'time')
     nbits = 1 if ro == 'pixel' else 3
     n_before, n_after = PRODUCTION_OUTSIDE
-    with h5py.File(srcf('step'), 'r') as S, h5py.File(srcf('hits'), 'r') as H, \
+    with contextlib.ExitStack() as stack, h5py.File(srcf('step'), 'r') as S, h5py.File(srcf('hits'), 'r') as H, \
             h5py.File(srcf('labl'), 'r') as L, \
-            h5py.File(j(data, 'edepsim', 'j000000', f'edepsim_{task}_step.h5'), 'w') as ST, \
             h5py.File(name('step_deposit'), 'w') as SD, \
             h5py.File(name('hits'), 'w') as HO, \
             h5py.File(j(sup, f'supera_{ro}_{task}.h5'), 'w') as LO:
         keys = sorted(k for k in S if k.startswith('entry_'))
-        src_entries = [S[k] for k in keys]
-        st_e = _write_dprod(ST, src_entries, len(keys))
-        sd_e = _write_dprod(SD, src_entries, len(keys))
-        h_e = _write_dprod(HO, src_entries, len(keys))
-        l_e = _write_dprod(LO, src_entries, len(keys))
+        n_ev = len(keys)
+        eids = [int(S[k].attrs['event_id']) for k in keys]
+        job = i * merge + np.arange(n_ev) * merge // max(n_ev, 1)
+        job_event = np.array([int((job[:e] == job[e]).sum()) for e in range(n_ev)])
+        st_e = []
+        for jid in np.unique(job):
+            sel = np.flatnonzero(job == jid)
+            ST = h5py.File(j(data, 'edepsim', 'j000000',
+                             f'edepsim_j{jid:06d}-{jid:06d}_step.h5'), 'w')
+            stack.enter_context(ST)
+            st_e += _write_dprod(ST, [eids[e] for e in sel], job[sel], job_event[sel])
+        sd_e = _write_dprod(SD, eids, job, job_event)
+        h_e = _write_dprod(HO, eids, job, job_event)
+        l_e = _write_dprod(LO, eids, job, job_event)
         for c, kind in ((SD, 'step_deposit'), (HO, 'hits')):
             cfg = c.create_group('config')
             cfg.attrs.update(format_version=3, readout_type=ro, role=kind,

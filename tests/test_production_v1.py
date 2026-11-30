@@ -25,6 +25,7 @@ from pimm_data.testing import (PRODUCTION_OUTSIDE, PRODUCTION_THRESHOLD,
                                make_production_sample)
 
 N_EVENTS, N_FILES = 3, 2
+MERGE = 2       # edep-sim jobs per task, as dprod's merge (f3_10k: 5)
 
 
 @pytest.fixture(scope='module', params=['wire', 'pixel'])
@@ -33,7 +34,7 @@ def sample(request, tmp_path_factory):
     ro = request.param
     data, src = make_production_sample(str(tmp_path_factory.mktemp(f'pv1_{ro}')),
                                        readout_type=ro, n_events=N_EVENTS,
-                                       n_files=N_FILES)
+                                       n_files=N_FILES, merge=MERGE)
     return ro, data, src
 
 
@@ -181,10 +182,22 @@ def test_pairing_and_errors(sample):
     f = production_files(data, ro)
     ds = JAXTPCDataset(data_root=data, files=f, modalities=('step', 'sensor', 'hits'),
                        labels='all')
-    names = [os.path.basename(r.h5_files[0]) for _, r in ds._readers_named()]
-    assert all('j000000-000000' in n for n in names), names
-    ids = [ds.step_reader.event_id_of(i) for i in range(len(ds))]
+    names = [os.path.basename(r.h5_files[0]) for n, r in ds._readers_named()
+             if n != 'step']
+    assert all('j000000-000001' in n for n in names), names
+    assert len(ds.step_reader.h5_files) == MERGE * N_FILES   # one per job
+    ids = [ds.step_deposit_reader.event_id_of(i) for i in range(len(ds))]
     assert ids == [ds.labl_reader.event_id_of(i) for i in range(len(ds))]
+    # one task: its jobs' step files only
+    one = production_files(data, ro, tasks='j000002-000003')
+    assert [os.path.basename(p) for p in one['step']] == [
+        'edepsim_j000002-000002_step.h5', 'edepsim_j000003-000003_step.h5']
+    assert len(JAXTPCDataset(data_root=data, files=one,
+                             modalities=('step',))) == N_EVENTS
+    # a job's step file missing: refused, not misread
+    g = dict(f, step=f['step'][1:])
+    with pytest.raises(ValueError, match='no edep-sim step file'):
+        JAXTPCDataset(data_root=data, files=g, modalities=('step',))
     g = dict(f)
     del g['step_deposit']
     with pytest.raises(ValueError, match='step_deposit'):

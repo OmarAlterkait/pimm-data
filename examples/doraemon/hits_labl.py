@@ -1,11 +1,11 @@
-"""hits + labl: per-plane 2D panoptic segmentation of the hit entries.
+"""hits + label: per-plane 2D panoptic segmentation of the hit entries.
 
-    python examples/doraemon_final/hits_labl.py [wire|pixel]
+    python examples/doraemon/hits_labl.py [wire|pixel]
 
 hits coord is detector-index space: (wire, time) on wire planes, (py, pz, time) on pixel;
-plane_id says which plane. Labels reach hits only through labl's per-plane maps
-(hits.group), so the same instance id appears on every plane it crosses. Pixel hits that
-are not on a sensor pixel (about 13%) carry -1, as pysupera labels none of them.
+plane_id says which plane. Hit groups carry the volume's group ids (the ones step_deposit
+and the label use), so the same instance id appears on every plane it crosses. energy is
+the file's charge: electrons on wire, electron/us on pixel.
 """
 import sys
 

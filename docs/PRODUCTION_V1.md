@@ -8,20 +8,29 @@ of our own.
 ```python
 from pimm_data import JAXTPCDataset, production_files
 
-files = production_files('<campaign>/data', 'wire')      # or 'pixel'
-ds = JAXTPCDataset(data_root='<campaign>/data', files=files,
+root = '/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data'
+files = production_files(root, 'wire')      # or 'pixel'
+ds = JAXTPCDataset(data_root=root, files=files,
                    modalities=('step', 'hits'), labels='all',
                    keypoints=('all', 'fragment'))
 ```
 
 `production_files(data_root, readout, tasks='*', bucket='*')` globs dprod's
-layout; shards of all modalities pair by the task token (`j000000-000004`).
+layout; `tasks` is a pattern or a list of task tokens. Examples on the campaign
+being produced: `examples/doraemon/`.
+
+A task (`j000000-000004`) merges 5 edep-sim jobs: JAXTPC and pysupera write one
+file per task, edep-sim one step file per job (200 events). The task's files
+pair by the task token. Steps are found by the campaign-unique `event_id`
+(`/dprod/events`) in the step files of the task's jobs, which
+`production_files` lists; an event with no step file is refused at
+construction.
 
 ## Files and what the loader does with them
 
 | file | content | loader |
 |---|---|---|
-| `edepsim/<b>/edepsim_<task>_step.h5` | every Geant4 step: `positions` (float32 mm), `de`, `dx`, `theta`, `phi`, `t` (ns), `p`, `track_id`; shared by the readouts | `step`: `coord`, `energy`, `dx`, `theta`, `phi`, `t0_us`, `p`, `track_id` |
+| `edepsim/<b>/edepsim_<job>_step.h5` (one per job) | every Geant4 step: `positions` (float32 mm), `de`, `dx`, `theta`, `phi`, `t` (ns), `p`, `track_id`; shared by the readouts | `step`: `coord`, `energy`, `dx`, `theta`, `phi`, `t0_us`, `p`, `track_id` |
 | `jaxtpc_<ro>/.../step_deposit/*.h5` | per volume: `step_index` (rows, diff-coded), `charge`, `photons`, `group_runs`, `in_window` bits | joined onto `step`: `volume_id` (-1: no volume), `group`, `charge`, `photons` (NaN outside), `in_window` (1: reaches a plane inside the window) |
 | `jaxtpc_<ro>/.../hits/*.h5` | per plane: `group_ids` (1-based), `group_sizes`, `group_center_*`, `offset_*`, `charge` (int32 x `scale_factor`) | `hits`: `coord`, `energy` (file unit: wire `electron`, pixel `electron/us`), `plane_id`, `group` |
 | `jaxtpc_<ro>/.../sensor/*.h5` | thresholded readout (pixel `values` now int32) | `sensor`, unchanged |

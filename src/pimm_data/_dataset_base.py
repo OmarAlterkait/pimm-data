@@ -145,8 +145,12 @@ class ShardEventDataset(Dataset):
         """Build one joint cross-modality event index, injected into every
         reader so a global idx maps to the SAME physics event in all
         modalities (Phase A / D42 — see :mod:`pimm_data._joint_index`)."""
+        # a reader found by event_id (edep-sim's step in production v1) is
+        # not paired by shard
         self._n_events = build_joint_index(
-            self._readers_named(), allow_partial=self._allow_partial,
+            [(n, r) for n, r in self._readers_named()
+             if not getattr(r, 'outside_joint_index', False)],
+            allow_partial=self._allow_partial,
             source_label=source_label, filter_label=filter_label)
         #: what wrote each modality (see pimm_data._provenance)
         self.provenance = collect_provenance(self._readers_named(),

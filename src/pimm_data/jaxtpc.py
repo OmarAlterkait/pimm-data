@@ -307,6 +307,12 @@ class JAXTPCDataset(ShardEventDataset):
                     data_root=self._modality_root('step_deposit'), split=split,
                     files=files.get('step_deposit'),
                     dataset_name=dataset_name, volume=volume)
+                if min_deposits > 0:
+                    raise ValueError("min_deposits= counts JAXTPC step "
+                                     "deposits; edep-sim's step has none")
+                # A task merges several edep-sim jobs: step files do not pair
+                # with the task's files by name. Steps are found by event_id.
+                self.step_reader.outside_joint_index = True
         if in_window_only and self.step_deposit_reader is None:
             raise ValueError("in_window_only= selects edep-sim steps by "
                              "step_deposit's in_window; there is none here")
@@ -353,7 +359,9 @@ class JAXTPCDataset(ShardEventDataset):
             if self.hits_reader is not None:
                 self.hits_reader.planes = planes
 
-        self._canonical_reader = (self.step_reader or self.sensor_reader
+        step_named = (self.step_reader if self.step_deposit_reader is None
+                      else self.step_deposit_reader)
+        self._canonical_reader = (step_named or self.sensor_reader
                                   or self.hits_reader or self.labl_reader)
         # Phase A / D42: build ONE joint cross-modality event index and inject
         # it into every reader, so a single global idx maps to the SAME
@@ -365,6 +373,8 @@ class JAXTPCDataset(ShardEventDataset):
             source_label=f"JAXTPCDataset({self._source_data_root!r})",
             filter_label=(f"min_deposits={self._min_deposits}"
                           if self._min_deposits > 0 else ''))
+        if self.step_deposit_reader is not None:
+            self._check_step_event_ids()
 
         super().__init__(
             split=split, data_root=data_root,
@@ -410,8 +420,11 @@ class JAXTPCDataset(ShardEventDataset):
             data['sensor']['name'] = data['name']
 
         if self.step_reader is not None:
-            data['step'] = self.step_reader.read_event(real_idx)
-            if self.step_deposit_reader is not None:
+            if self.step_deposit_reader is None:
+                data['step'] = self.step_reader.read_event(real_idx)
+            else:
+                data['step'] = self.step_reader.read_event_id(
+                    self.step_deposit_reader.event_id_of(real_idx))
                 self._join_step_deposit(
                     data['step'], self.step_deposit_reader.read_event(real_idx))
 
@@ -444,6 +457,22 @@ class JAXTPCDataset(ShardEventDataset):
     # ------------------------------------------------------------------
     # Per-modality builders
     # ------------------------------------------------------------------
+
+    def _check_step_event_ids(self):
+        """Every event must have its edep-sim step: the step files are found
+        by ``event_id`` (``/dprod/events``), not paired by name."""
+        r = self.step_deposit_reader
+        ids = [r.event_id_of(i) for i in range(self._n_events)]
+        if any(e is None for e in ids):
+            raise ValueError("step_deposit files carry no /dprod/events "
+                             "event_id; edep-sim steps are found by it")
+        miss = ~self.step_reader.has_event_ids(ids)
+        if miss.any():
+            bad = [ids[i] for i in np.flatnonzero(miss)[:5]]
+            raise ValueError(
+                f"{int(miss.sum())} of {len(ids)} events have no edep-sim "
+                f"step file (event_id {bad}...): files['step'] must cover "
+                f"the edep-sim jobs of every task (production_files does)")
 
     def _join_step_deposit(self, st, sd):
         """Production v1: the readout simulation's view of edep-sim's steps.
@@ -991,18 +1020,36 @@ class JAXTPCDataset(ShardEventDataset):
 def production_files(data_root, readout, tasks='*', bucket='*'):
     """``files=`` for a dprod production v1 campaign's ``data/`` directory::
 
-        data/edepsim/<bucket>/edepsim_<task>_step.h5
+        data/edepsim/<bucket>/edepsim_<job>_step.h5        one per edep-sim job
         data/jaxtpc_<ro>/<bucket>/jaxtpc_<ro>_<task>/{sensor,hits,step_deposit}/*.h5
         data/supera_<ro>/<bucket>/supera_<ro>_<task>/supera_<ro>_<task>.h5
 
-    ``tasks`` / ``bucket``: glob patterns (``'j000000-00000[0-4]'``,
-    ``'j000000'``). Shards pair by the task token (``j000000-000004``)."""
+    ``tasks``: a glob pattern on the task token (``'j000000-00000[0-4]'``) or a
+    list of tokens / patterns; ``bucket``: a glob pattern (``'j000000'``). A
+    task merges several edep-sim jobs (``j000000-000004`` holds jobs 0-4, each
+    its own step file): ``'step'`` lists the files of the matched tasks' jobs.
+    The other modalities pair by the task token; steps are found by
+    ``event_id``."""
+    import glob
     import os
+    import re
     j = os.path.join
-    sim = j(data_root, f'jaxtpc_{readout}', bucket, f'jaxtpc_{readout}_{tasks}')
-    sup = j(data_root, f'supera_{readout}', bucket, f'supera_{readout}_{tasks}')
-    out = {'step': j(data_root, 'edepsim', bucket, f'edepsim_{tasks}_step.h5'),
-           'labl': j(sup, f'supera_{readout}_{tasks}.h5')}
-    for m in ('sensor', 'hits', 'step_deposit'):
-        out[m] = j(sim, m, '*.h5')
+    pats = [tasks] if isinstance(tasks, str) else list(tasks)
+    out = {m: [] for m in ('sensor', 'hits', 'step_deposit', 'labl')}
+    for t in pats:
+        sim = j(data_root, f'jaxtpc_{readout}', bucket, f'jaxtpc_{readout}_{t}')
+        sup = j(data_root, f'supera_{readout}', bucket, f'supera_{readout}_{t}')
+        out['labl'].append(j(sup, f'supera_{readout}_{t}.h5'))
+        for m in ('sensor', 'hits', 'step_deposit'):
+            out[m].append(j(sim, m, '*.h5'))
+    token = re.compile(r'j(\d{6})-(\d{6})')
+
+    def jobs_of(path):
+        m = token.findall(os.path.basename(path))
+        return range(int(m[-1][0]), int(m[-1][1]) + 1) if m else range(0)
+    jobs = {k for pat in out['step_deposit'] for p in glob.glob(pat)
+            for k in jobs_of(os.path.dirname(os.path.dirname(p)))}
+    out['step'] = sorted(
+        p for p in glob.glob(j(data_root, 'edepsim', bucket, 'edepsim_*_step.h5'))
+        if any(k in jobs for k in jobs_of(p)))
     return out

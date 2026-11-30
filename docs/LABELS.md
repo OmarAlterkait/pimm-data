@@ -52,8 +52,14 @@ nowhere else.
 
 ## What lives where
 
+**Production v1** (dprod: edep-sim step, JAXTPC `step_deposit` / hits / sensor,
+pysupera's label file) is the format produced now, e.g. the campaign
+`doraemon_campaigns/doraemon_2026_f3_10k`: see `docs/PRODUCTION_V1.md` and
+`examples/doraemon/`. Step and hits both carry volume group ids; the label file
+maps each group to a fragment row. The layouts below are the 1M campaign's.
+
 **The final layout (v2)** is the one released for training
-(`doraemon_2026_1M_lartpc/final_10k`; layout and examples in `examples/doraemon_final/`):
+(`doraemon_2026_1M_lartpc/final_10k`; layout notes in git history: `examples/doraemon_final/`):
 - step per readout, holding only that readout's in-window deposits (root attr
   `deposits='in_window'`), rows in position order; `deposit_to_group` (groups numbered
   by position), `qs_fractions` (a group straddling the window edge sums below 1);
