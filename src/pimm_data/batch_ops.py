@@ -76,8 +76,8 @@ def split_event(batch, i):
             lo, hi = span.get(key[:-len('_offset')], (0, 0))
             out[key] = batch[key].new_tensor([hi - lo])     # single-event offset (1,)
             continue
-        if kind == 'instance':                              # slice by its own row-space
-            lo, hi = sub_span.get(spec[1], (0, 0))
+        if _roles.row_space(spec) is not None:              # slice by its own row-space
+            lo, hi = sub_span.get(_roles.row_space(spec), (0, 0))
             out[key] = batch[key][lo:hi]
             continue
         if kind == 'edge':

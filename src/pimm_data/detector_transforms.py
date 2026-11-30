@@ -26,6 +26,7 @@ All three operate on the ``sensor`` sub-dict — wrap them in
 
 import copy
 import hashlib
+import random
 
 import numpy as np
 import torch
@@ -63,7 +64,8 @@ class Apply:
 
     (Scope of "shared" = the global draws — a fixed, size-independent count
     (angle/flip/scale); per-point transforms like jitter have no well-defined
-    cross-part "same". The inner transforms must use the global ``np.random``.)
+    cross-part "same". The inner transforms must use the global ``np.random`` /
+    ``random``; both are replayed.)
     """
 
     def __init__(self, on, transforms=None, required=False):
@@ -84,10 +86,14 @@ class Apply:
             return data_dict
         # multi-part is IMPLICITLY shared: replay the same RNG draw per part so
         # geometric decisions co-register. Single part -> no state juggling.
-        state = np.random.get_state() if len(present) > 1 else None
+        # Both generators: the augmentations draw their decisions from
+        # python's `random` (apply or not) and their values from numpy.
+        state = ((np.random.get_state(), random.getstate())
+                 if len(present) > 1 else None)
         for m in present:
             if state is not None:
-                np.random.set_state(state)
+                np.random.set_state(state[0])
+                random.setstate(state[1])
             data_dict[m] = self.inner(data_dict[m])
         return data_dict
 

@@ -32,7 +32,20 @@ def collate_with_roles(samples):
     offs = lambda part: [s[okey(part)] for s in samples]
     owner = lambda key: _roles.part_of(key, parts) or ('' if '' in parts else None)
     out = {}
+    # label columns: ('label', grp) compacts on its own; ('label', space, ok)
+    # jointly over every column of its id space, so one object keeps one id
+    # in all of them (step points, hits points, keypoints)
+    groups = {}
     for key in keys:
+        spec = roles.get(key)
+        if spec is not None and _roles.role_kind(spec) == 'label':
+            gid = ('space', spec[1]) if _roles.is_space_label(spec) else ('key', key)
+            groups.setdefault(gid, []).append(key)
+    for grp_keys in groups.values():
+        out.update(_roles.cat_label_group({k: col(k) for k in grp_keys}))
+    for key in keys:
+        if key in out:
+            continue
         spec = roles.get(key)
         if key == 'offset' or key.endswith('_offset'):
             out[key] = _roles.cat_offset(col(key)); continue
@@ -46,8 +59,6 @@ def collate_with_roles(samples):
             else:
                 src, dst = tgt
                 out[key] = _roles._shift_concat(col(key), offs(src), offs(dst))
-        elif kind == 'label':
-            out[key] = _roles.cat_label_col(col(key))
         elif kind == 'ref':
             if okey(spec[1]) not in samples[0]:
                 raise KeyError(

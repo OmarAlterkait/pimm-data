@@ -74,9 +74,17 @@ checks it on real data).
 - **Unlabelled points (-1).** Deposits of groups pysupera does not own (under threshold);
   pixel hits that are not on a sensor pixel (about 13%, to be removed later).
 - **Per-object properties.** PDG, primary, momentum, start/end and first/last points,
-  ancestry and vertex are columns of the `particle` / `interaction` tables. Reach them
+  ancestry and vertex are columns of the `particle` / `interaction` tables (in the
+  detector frame: transforms do not touch tables; `keypoints=` gives positions that move). Reach them
   through a point's instance id. `segment_pdg`, `is_primary`, `momentum` and `vertex` can
   also be broadcast to points by naming them, for losses that read them per point.
+
+## Keypoints
+
+`dataset(ro, ('step',), 'all', keypoints='all')` adds pysupera's keypoints in 3D
+(particle first / last visible point, interaction vertex) as step's second row-space,
+moved by step's geometric transforms with `coord`. Without step they are a part
+`keypoint`. They are not projected to hits. See `docs/LABELS.md` (Keypoints).
 
 ## What each combination gives
 

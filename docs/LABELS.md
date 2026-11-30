@@ -212,6 +212,44 @@ correspondence: hits give each readout entry's group and `deposit_to_group`, so 
 group is the shared key, label-free. Nothing above the group appears. There is no
 `bridges` part; its arrays were duplicates of these references.
 
+## Keypoints (`keypoints=`)
+
+`JAXTPCDataset(keypoints='all')` adds pysupera's points of interest, in 3D, in the
+detector frame (mm, the frame of `step.coord`), with their time (us):
+
+| kind | point |
+|---|---|
+| `particle_first` | first visible point of an instance: start of its earliest step that left hits (`particle.first_pos`); LE and buried-delta steps excluded |
+| `particle_last` | last visible point (`particle.last_pos`); showers have none |
+| `vertex` | interaction vertex (`interaction` x, y, z, time: generator truth). About 70% of vertices have a primary starting within 3 mm; the rest are neutral-led, with no charge there |
+| `fragment_first` / `fragment_last` | once the labels carry them (pysupera writes first / last for instances only) |
+
+Each row: `keypoint` (K, 3), `keypoint_t0_us`, `keypoint_kind` (index into
+`_keypoints.KINDS`), `keypoint_particle` / `keypoint_interaction` (the same ids as
+the points' `instance_particle` / `instance_interaction`), `keypoint_mom` (MeV/c;
+NaN for a vertex). With `le_is_stuff`, LE instances (no id on points) have none.
+
+- **Not recomputed from deposits.** Step times are float16 (about 1 ns at the beam
+  time) and rows are in position order, so pysupera's choice of first / last step
+  cannot be redone exactly: its own rule on the final step reproduces its instance
+  points for 88-90% (first) / 85-89% (last), within 0.5 mm.
+- **3D only.** A readout-space keypoint ((wire, tick) per plane, pixel
+  (py, pz, tick)) depends on the detector simulation's geometry and drift. That
+  projection belongs to the simulation, not to the loader.
+- **Hosted with step.** With `step` loaded, keypoints are step's second row-space
+  (`Collect(..., offset_keys_dict=dict(offset='coord', keypoint_offset='keypoint'))`
+  emits `step_keypoint_offset`). Step's geometric transforms move `keypoint` with
+  `coord` (shift, centre, normalise, rotate, flip, scale, elastic distortion) and
+  turn `keypoint_mom` like a vector (rotate, flip; an anisotropic scale turns it and
+  keeps its length). Point subsampling, voxelizing and crops leave keypoints alone.
+  Without step (hits only) they are a part of their own, `keypoint` (`coord`,
+  `t0_us`, `kind`, `particle`, `interaction`, `mom`), which 2D transforms do not touch.
+- **One object, one id.** Instance ids have the role `('label', space, ok)`: collate
+  compacts every column of an id space together (step points, hits points,
+  keypoints), so a keypoint's object has its points' id after collate too.
+- A multi-part `Apply(on=(a, b))` replays numpy's and python's random state, so the
+  parts get the same augmentation (`RandomRotate` / `RandomFlip` decide with python's).
+
 ## Verified facts that set the key list
 
 | fact | consequence |

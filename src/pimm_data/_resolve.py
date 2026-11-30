@@ -254,7 +254,9 @@ def resolve(data, on, keys, preset='pilarnet', momentum='start',
             # a categorical id: collate compacts it per event and makes it
             # unique across the batch, so merged or batched events never
             # share one; per event it is a table row until then
-            sub.setdefault('_roles', {})[out] = ('label', out)
+            # an id space: compacted together with every other column of
+            # the same objects (hits, step, keypoints)
+            sub.setdefault('_roles', {})[out] = ('label', out, None)
     if own:
         drop_point_refs(sub)
     return data

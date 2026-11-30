@@ -1,0 +1,227 @@
+"""Keypoints (``keypoints=``): pysupera's points, in 3D, carried correctly.
+
+- they are the label tables' own values (particle first / last, vertex);
+- step's geometric transforms move them with ``coord``, and turn their
+  momenta like vectors; subsampling and crops leave them;
+- collate gives a keypoint's object the same id as that object's points;
+- without step they are a part of their own;
+- a multi-part ``Apply`` makes the same decisions on every part.
+"""
+
+import os
+
+import numpy as np
+import pytest
+import torch
+
+from pimm_data import JAXTPCDataset, collate_fn, split_event
+from pimm_data._keypoints import KINDS
+from pimm_data._shard_meta import clear_cache
+from pimm_data.transform import Compose
+from pimm_data.testing import make_jaxtpc_sample
+
+from _format2_helpers import N_EVENTS, _to_tasks
+
+TASK = 'jaxtpc_wire_j000000-000004'
+KP = ('keypoint', 'keypoint_t0_us', 'keypoint_kind', 'keypoint_particle',
+      'keypoint_interaction', 'keypoint_mom')
+
+
+@pytest.fixture(scope='module')
+def files(tmp_path_factory):
+    clear_cache()
+    base = tmp_path_factory.mktemp('kp')
+    src = make_jaxtpc_sample(str(base / 'f1'), n_events=N_EVENTS, n_files=1)
+    root = _to_tasks(src, str(base / 'f2'), [TASK])
+    return root, {m: os.path.join(root, 'j*', '*', m, '*.h5')
+                  for m in ('step', 'hits', 'labl')}
+
+
+def _ds(files, **kw):
+    root, f = files
+    kw.setdefault('modalities', ('step',))
+    return JAXTPCDataset(data_root=root, files=f, **kw)
+
+
+def test_keypoints_are_the_tables_values(files):
+    ds = _ds(files, labels='all', keypoints='all')
+    for i in range(len(ds)):
+        x = ds.get_data(i)
+        s, p, it = x['step'], x['particle'], x['interaction']
+        rows = np.arange(len(p['parent']))
+        kind = s['keypoint_kind'][:, 0]
+        for which, k in (('first', 0), ('last', 1)):
+            sel = ((p['instance'] == rows) & np.isfinite(p[f'{which}_pos'][:, 0])
+                   & (p['pid'] != 5))
+            m = kind == k
+            np.testing.assert_array_equal(s['keypoint_particle'][m, 0], rows[sel])
+            np.testing.assert_allclose(s['keypoint'][m], p[f'{which}_pos'][sel, :3],
+                                       rtol=1e-6)
+            np.testing.assert_allclose(s['keypoint_t0_us'][m, 0],
+                                       p[f'{which}_pos'][sel, 3] / 1000, rtol=1e-6)
+            np.testing.assert_allclose(s['keypoint_mom'][m], p[f'{which}_mom'][sel, :3],
+                                       rtol=1e-6)
+            np.testing.assert_array_equal(s['keypoint_interaction'][m, 0],
+                                          p['interaction'][sel])
+        m = kind == KINDS.index('vertex')
+        np.testing.assert_allclose(
+            s['keypoint'][m], np.stack([it['x'], it['y'], it['z']], 1), rtol=1e-6)
+        assert (s['keypoint_particle'][m] == -1).all()
+        np.testing.assert_array_equal(s['keypoint_interaction'][m, 0],
+                                      np.arange(len(it['x'])))
+
+
+def test_fragment_keypoints_need_the_labels(files):
+    ds = _ds(files, keypoints='fragment')
+    with pytest.raises(ValueError, match='fragment_first_pos'):
+        ds.get_data(0)
+
+
+def test_geometric_transforms_move_keypoints_with_coord(files):
+    """A keypoint placed on a point stays on it through every geometric op,
+    the elastic field included."""
+    ds = _ds(files, keypoints='all')
+    x = ds.get_data(0)
+    s = x['step']
+    k = min(len(s['keypoint']), len(s['coord']))
+    s['keypoint'] = s['keypoint'][:k].copy()
+    s['keypoint'][:] = s['coord'][:k]
+    s['keypoint'][0] = np.nan            # a missing point stays missing
+    np.random.seed(0)
+    Compose([dict(type='Apply', on='step', transforms=[
+        dict(type='CenterShift'),
+        dict(type='RandomRotate', angle=[-1, 1], axis='z', always_apply=True),
+        dict(type='RandomRotate', angle=[-1, 1], axis='x', always_apply=True),
+        dict(type='RandomFlip', p=1.0, axes=('x', 'y')),
+        dict(type='RandomScale', scale=[0.8, 1.2], anisotropic=True),
+        dict(type='RandomShift', shift=((-5, 5), (-5, 5), (-5, 5))),
+        dict(type='ElasticDistortion', distortion_params=[[20.0, 40.0]]),
+        dict(type='NormalizeCoord'),
+    ])])(x)
+    assert np.isnan(s['keypoint'][0]).all()
+    np.testing.assert_allclose(s['keypoint'][1:], s['coord'][1:k], atol=1e-4)
+
+
+def test_momenta_turn_like_vectors(files):
+    """Rotation and flip turn a momentum as they turn the segment between two
+    points; a shift does not; an anisotropic scale turns it along with the
+    stretched frame and keeps its length."""
+    ds = _ds(files, keypoints='all')
+    x = ds.get_data(0)
+    s = x['step']
+    c = s['coord'].astype(np.float64)
+    seg = c[1] - c[0]
+    s['keypoint_mom'][:] = seg
+    norm = np.linalg.norm(seg)
+    np.random.seed(1)
+    Compose([dict(type='Apply', on='step', transforms=[
+        dict(type='RandomRotate', angle=[-1, 1], axis='y', always_apply=True),
+        dict(type='RandomFlip', p=1.0, axes=('z',)),
+        dict(type='RandomShift', shift=((-5, 5), (-5, 5), (-5, 5))),
+        dict(type='CenterShift'),
+    ])])(x)
+    new_seg = s['coord'][1].astype(np.float64) - s['coord'][0]
+    mom = s['keypoint_mom'][np.isfinite(s['keypoint_mom'][:, 0])]
+    np.testing.assert_allclose(mom, np.broadcast_to(new_seg, mom.shape), rtol=1e-4, atol=1e-3)
+    # anisotropic scale: direction of the stretched segment, original length
+    x = ds.get_data(0)
+    s = x['step']
+    s['keypoint_mom'][:] = seg
+    np.random.seed(2)
+    Compose([dict(type='Apply', on='step', transforms=[
+        dict(type='RandomScale', scale=[0.5, 2.0], anisotropic=True)])])(x)
+    new_seg = s['coord'][1].astype(np.float64) - s['coord'][0]
+    mom = s['keypoint_mom'][np.isfinite(s['keypoint_mom'][:, 0])]
+    np.testing.assert_allclose(mom, np.broadcast_to(new_seg / np.linalg.norm(new_seg) * norm,
+                                                    mom.shape), rtol=1e-4, atol=1e-3)
+
+
+def _collect_step(extra=()):
+    return dict(type='Collect', parts={'step': dict(
+        keys=('coord', 'instance_particle', 'instance_interaction') + KP + extra,
+        offset_keys_dict=dict(offset='coord', keypoint_offset='keypoint'))})
+
+
+def test_subsampling_leaves_keypoints_and_ids_match_after_collate(files):
+    ds = _ds(files, labels='all', keypoints='all', le_is_stuff=False, transform=[
+        dict(type='Apply', on='step', transforms=[
+            dict(type='GridSample', grid_size=200.0, hash_type='fnv', mode='train'),
+            dict(type='RandomDropout', dropout_ratio=0.3, dropout_application_ratio=1.0),
+            dict(type='SphereCrop', point_max=50, mode='random'),
+        ]),
+        dict(type='ToTensor'),
+        _collect_step(),
+    ])
+    raw = [ds.get_data(i)['step'] for i in range(2)]
+    b = collate_fn([ds[0], ds[1]])
+    assert b['step_keypoint_offset'].tolist() == [
+        len(raw[0]['keypoint']), len(raw[0]['keypoint']) + len(raw[1]['keypoint'])]
+    assert b['_roles']['step_keypoint_particle'] == (
+        'label', 'instance_particle', 'step_keypoint_offset')
+    # one object, one id: map each event's raw particle rows to the batch ids
+    # through the full (un-subsampled) event, then compare
+    full = collate_fn([Compose([dict(type='ToTensor'), _collect_step()])(
+        {'step': ds.get_data(i)['step'], 'name': str(i)}) for i in range(2)])
+    for key, kp in (('step_instance_particle', 'step_keypoint_particle'),
+                    ('step_instance_interaction', 'step_keypoint_interaction')):
+        rawcol = 'instance_particle' if 'particle' in key else 'instance_interaction'
+        rawkp = 'keypoint_particle' if 'particle' in key else 'keypoint_interaction'
+        pts_raw = np.concatenate([r[rawcol][:, 0] for r in raw])
+        ev = np.repeat([0, 1], [len(r[rawcol]) for r in raw])
+        pmap = {}
+        for e, r_, g in zip(ev, pts_raw, full[key][:, 0].tolist()):
+            if r_ >= 0:
+                assert pmap.setdefault((e, r_), g) == g
+        kraw = np.concatenate([r[rawkp][:, 0] for r in raw])
+        kev = np.repeat([0, 1], [len(r[rawkp]) for r in raw])
+        hit = 0
+        for e, r_, g in zip(kev, kraw, full[kp][:, 0].tolist()):
+            if (e, r_) in pmap:
+                assert pmap[(e, r_)] == g
+                hit += 1
+        assert hit > 0
+    one = split_event(full, 1)
+    np.testing.assert_allclose(one['step_keypoint'].numpy(), raw[1]['keypoint'])
+
+
+def test_without_step_keypoints_are_their_own_part(files):
+    ds = _ds(files, modalities=('hits',), labels='all', keypoints='all')
+    x = ds.get_data(0)
+    assert 'keypoint' in x and 'keypoint' not in x['hits']
+    kp = x['keypoint']
+    assert kp['coord'].shape[1] == 3 and len(kp['coord']) == len(kp['particle'])
+    b = collate_fn([Compose([dict(type='ToTensor'), dict(type='Collect', parts={
+        'hits': dict(keys=('coord', 'instance_particle')),
+        'keypoint': dict(keys=('coord', 'kind', 'particle', 'mom')),
+    })])(ds.get_data(i)) for i in range(2)])
+    assert b['keypoint_offset'].shape == (2,)
+    # the same object has the same id in hits and in keypoints
+    raw = ds.get_data(0)
+    n0, k0 = len(raw['hits']['coord']), len(raw['keypoint']['coord'])
+    m = {}
+    for r_, g in zip(raw['hits']['instance_particle'][:, 0],
+                     b['hits_instance_particle'][:n0, 0].tolist()):
+        if r_ >= 0:
+            m[r_] = g
+    for r_, g in zip(raw['keypoint']['particle'][:, 0],
+                     b['keypoint_particle'][:k0, 0].tolist()):
+        if r_ in m:
+            assert m[r_] == g
+
+
+def test_multipart_apply_makes_one_decision():
+    """RandomRotate / RandomFlip decide with python's random: a tuple Apply
+    replays it too, so both parts get the same augmentation every time."""
+    rng = np.random.default_rng(0)
+    c = rng.normal(size=(20, 3)).astype(np.float32)
+    pipe = Compose([dict(type='Apply', on=('a', 'b'), transforms=[
+        dict(type='RandomRotate', angle=[-1, 1], axis='z', p=0.5),
+        dict(type='RandomFlip', p=0.5, axes=('x', 'y')),
+        dict(type='RandomDropout', dropout_ratio=0.5, dropout_application_ratio=0.5),
+    ])])
+    for seed in range(30):
+        np.random.seed(seed)
+        import random
+        random.seed(seed)
+        out = pipe({'a': {'coord': c.copy()}, 'b': {'coord': c.copy()}})
+        np.testing.assert_array_equal(out['a']['coord'], out['b']['coord'])

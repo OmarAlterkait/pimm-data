@@ -19,6 +19,7 @@ spec                meaning / collate behaviour
 ``('edge',(s,d))``  bipartite cross-store — row 0 shifts by ``s``'s node count, row 1 by ``d``'s
 ``('instance',ok)`` rows in a SECOND row-space — concat; counted by the role-declared offset key ``ok``
 ``('label',grp)``   categorical id — compact per event to ``0..K-1`` then add running distinct-count base, joint over ``grp``
+``('label',sp,ok)`` id of ID SPACE ``sp`` — compacted per event over the UNION of every column of ``sp`` (any part), so one object keeps one id in all of them; rows of the second row-space counted by ``ok`` (a keypoint's object), or the part's own rows if ``ok`` is None
 ``('ref',part)``    per-row foreign key into part ``part``'s rows (``-1`` = none) — concat + shift ``>= 0`` values by ``part``'s running row count
 ==================  =========================================================
 
@@ -108,6 +109,24 @@ def is_instance_spec(spec):
             and spec[0] == 'instance')
 
 
+def row_space(spec):
+    """The offset key of the SECOND row-space a key lives in, or None (its
+    part's own rows): ``('instance', ok)`` and ``('label', grp, ok)``."""
+    if is_instance_spec(spec):
+        return spec[1]
+    if is_space_label(spec):
+        return spec[2]
+    return None
+
+
+def is_space_label(spec):
+    """True for an id-space label ``('label', space, ok)``: compacted jointly
+    with every column of the same space (a 2-tuple ``('label', grp)`` is
+    compacted on its own)."""
+    return (isinstance(spec, (tuple, list)) and len(spec) == 3
+            and spec[0] == 'label')
+
+
 def subspace_offset_keys(keys, roles=None):
     """Offset keys that index a part's SECOND row-space, not a part.
 
@@ -117,7 +136,7 @@ def subspace_offset_keys(keys, roles=None):
     it from the specs. The ``*_inst_offset`` suffix is kept as a no-``roles``
     fallback (the conventional name for the bbox instance case).
     """
-    out = {spec[1] for spec in (roles or {}).values() if is_instance_spec(spec)}
+    out = {row_space(spec) for spec in (roles or {}).values()} - {None}
     out.update(k for k in keys if k.endswith('_inst_offset'))
     return out
 
@@ -217,6 +236,29 @@ def cat_label_col(values):
         out.append(o)
         base += int(uniq.numel())
     return torch.cat(out, dim=0)
+
+
+def cat_label_group(columns):
+    """('label', grp[, ok]): every column of one label group across the batch.
+
+    ``columns`` is ``{key: [per-event tensors]}``. Per event the ids are
+    compacted over the UNION of the group's columns, so one object keeps one
+    id in every column of its group (step points, hits points, a keypoint's
+    object), then a running distinct-count base makes them batch-unique.
+    Negative ids (-1: none) stay -1."""
+    keys = list(columns)
+    out = {k: [] for k in keys}
+    base = 0
+    for e in range(len(columns[keys[0]])):
+        vals = [torch.as_tensor(columns[k][e]) for k in keys]
+        uniq = torch.unique(torch.cat([v[v >= 0].reshape(-1).long() for v in vals]))
+        for k, v in zip(keys, vals):
+            o = torch.full_like(v, -1)
+            keep = v >= 0
+            o[keep] = (torch.searchsorted(uniq, v[keep].long()) + base).to(o.dtype)
+            out[k].append(o)
+        base += int(uniq.numel())
+    return {k: torch.cat(v, dim=0) for k, v in out.items()}
 
 
 def stack_event(vals):

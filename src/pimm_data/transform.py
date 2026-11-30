@@ -19,6 +19,7 @@ import copy
 from collections.abc import Sequence, Mapping
 
 from ._registry import Registry
+from ._roles import row_space as _row_space
 
 TRANSFORMS = Registry("transforms")
 
@@ -68,7 +69,7 @@ def _augment_index_valid_keys(data_dict):
         if not shape or shape[0] != n_points:
             continue
         kind = roles_mod.role_kind(roles[k]) if k in roles else "point"
-        if kind in _SLICED_KINDS:
+        if kind in _SLICED_KINDS and roles_mod.row_space(roles.get(k)) is None:
             valid.append(k)
             present.add(k)
     # a listed key that is declared non-point, or is not one row per point,
@@ -77,7 +78,8 @@ def _augment_index_valid_keys(data_dict):
         k for k in valid
         if k not in data_dict
         or (getattr(data_dict[k], "shape", None) and data_dict[k].shape[0] == n_points
-            and (k not in roles or roles_mod.role_kind(roles[k]) in _SLICED_KINDS))]
+            and (k not in roles or (roles_mod.role_kind(roles[k]) in _SLICED_KINDS
+                                    and roles_mod.row_space(roles[k]) is None)))]
 
 
 def _valid_vertex_mask(data_dict):
@@ -91,13 +93,43 @@ def _valid_vertex_mask(data_dict):
     return ~(vertex == -1).all(axis=1)
 
 
-def _apply_to_v3_vertex(data_dict, transform):
-    """Co-transform a per-event/per-point ``vertex`` label with the geometric
-    op applied to ``coord`` (PILArNet v3 / panda). No-op when absent."""
+def _geometry_keys(data_dict, kind):
+    """Keys the part declares in ``_geometry`` as ``kind`` ('position' or
+    'direction'): positions in ``coord``'s frame that are not points (a
+    keypoint), and vectors (a keypoint's momentum)."""
+    return [k for k, v in (data_dict.get("_geometry") or {}).items()
+            if v == kind and k in data_dict]
+
+
+def _apply_to_v3_vertex(data_dict, transform, linear=None):
+    """Co-transform what lives in ``coord``'s frame with the geometric op
+    applied to ``coord``: a ``vertex`` label (PILArNet v3 / panda), every
+    ``_geometry`` position (``transform``) and every ``_geometry`` direction
+    (``linear``, the op's linear part; None leaves directions alone: a shift
+    does not turn a vector). NaN rows (no such point) stay NaN."""
     mask = _valid_vertex_mask(data_dict)
-    if mask is None or not mask.any():
-        return
-    data_dict["vertex"][mask] = transform(data_dict["vertex"][mask])
+    if mask is not None and mask.any():
+        data_dict["vertex"][mask] = transform(data_dict["vertex"][mask])
+    for k in _geometry_keys(data_dict, "position"):
+        v = np.asarray(data_dict[k])
+        if len(v):
+            data_dict[k] = np.asarray(transform(v.astype(np.float64))).astype(v.dtype)
+    if linear is not None:
+        for k in _geometry_keys(data_dict, "direction"):
+            v = np.asarray(data_dict[k])
+            if len(v):
+                data_dict[k] = np.asarray(linear(v.astype(np.float64))).astype(v.dtype)
+
+
+def _scale_direction(d, scale):
+    """A direction under ``coord *= scale``: it follows the stretched frame and
+    keeps its length (an anisotropic scale turns it; an isotropic one does
+    not)."""
+    n0 = np.linalg.norm(d, axis=-1, keepdims=True)
+    d2 = d * scale
+    n1 = np.linalg.norm(d2, axis=-1, keepdims=True)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(n1 > 0, d2 * n0 / n1, d)
 
 
 def _translate_axis(points, dim, value):
@@ -137,7 +169,8 @@ def _rotate_about_center(data_dict, rot_t, center=None):
         center = np.asarray(center)
         data_dict["coord"] = (data_dict["coord"] - center) @ rot_t.T + center
         _apply_to_v3_vertex(
-            data_dict, lambda v: (v - center) @ rot_t.T + center)
+            data_dict, lambda v: (v - center) @ rot_t.T + center,
+            linear=lambda d: d @ rot_t.T)
     if "normal" in data_dict:
         data_dict["normal"] = data_dict["normal"] @ rot_t.T
     return data_dict
@@ -352,9 +385,9 @@ class Collect(object):
             roles = {k: 'point' for k in out if k not in self.offset_keys}
             for k, r in source.get('_roles', {}).items():
                 if k in out:
-                    if (pfx and isinstance(r, (tuple, list)) and r
-                            and r[0] == 'instance' and str(r[1]).startswith(pfx)):
-                        r = ('instance', r[1][len(pfx):])
+                    ok = _row_space(r)
+                    if pfx and ok is not None and str(ok).startswith(pfx):
+                        r = tuple(r[:-1]) + (ok[len(pfx):],)
                     roles[k] = r
             roles.update(self.roles)
             out['_roles'] = roles
@@ -420,7 +453,10 @@ class ToTensor(object):
         elif isinstance(data, np.ndarray) and np.issubdtype(data.dtype, np.floating):
             return torch.from_numpy(data).float()
         elif isinstance(data, Mapping):
-            result = {sub_key: self(item) for sub_key, item in data.items()}
+            # a part's metadata (its roles, its geometry declarations) is
+            # not data: it stays as declared
+            result = {sub_key: item if sub_key in ("_roles", "_geometry")
+                      else self(item) for sub_key, item in data.items()}
             return result
         elif isinstance(data, Sequence):
             result = [self(item) for item in data]
@@ -777,7 +813,8 @@ class RandomScale(object):
                 self.scale[0], self.scale[1], 3 if self.anisotropic else 1
             )
             data_dict["coord"] *= scale
-            _apply_to_v3_vertex(data_dict, lambda vertex: vertex * scale)
+            _apply_to_v3_vertex(data_dict, lambda vertex: vertex * scale,
+                                linear=lambda d: _scale_direction(d, scale))
         return data_dict
 
 
@@ -798,7 +835,8 @@ class RandomFlip(object):
             if random.random() < self.p:
                 data_dict["coord"][:, dim] = -data_dict["coord"][:, dim]
                 _apply_to_v3_vertex(
-                    data_dict, lambda v, d=dim: _negate_axis(v, d))
+                    data_dict, lambda v, d=dim: _negate_axis(v, d),
+                    linear=lambda v, d=dim: _negate_axis(v, d))
                 if "normal" in data_dict.keys():
                     data_dict["normal"][:, dim] = -data_dict["normal"][:, dim]
         return data_dict
@@ -985,10 +1023,23 @@ class ElasticDistortion(object):
     def __call__(self, data_dict):
         if "coord" in data_dict.keys() and self.distortion_params is not None:
             if random.random() < 0.95:
+                # positions in coord's frame (keypoints) move with the same
+                # field: distort them together with the points
+                pos = [(k, np.isfinite(np.asarray(data_dict[k])).all(axis=1))
+                       for k in _geometry_keys(data_dict, "position")]
+                n = len(data_dict["coord"])
+                pts = np.concatenate([data_dict["coord"]] + [
+                    np.asarray(data_dict[k])[m].astype(data_dict["coord"].dtype)
+                    for k, m in pos])
                 for granularity, magnitude in self.distortion_params:
-                    data_dict["coord"] = self.elastic_distortion(
-                        data_dict["coord"], granularity, magnitude
-                    )
+                    pts = self.elastic_distortion(pts, granularity, magnitude)
+                data_dict["coord"] = pts[:n]
+                o = n
+                for k, m in pos:
+                    v = np.array(data_dict[k])
+                    v[m] = pts[o:o + int(m.sum())]
+                    data_dict[k] = v
+                    o += int(m.sum())
         return data_dict
 
 

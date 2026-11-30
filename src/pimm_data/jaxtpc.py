@@ -43,7 +43,7 @@ import numpy as np
 
 from .builder import DATASETS
 from ._dataset_base import ShardEventDataset
-from . import _resolve
+from . import _keypoints, _resolve
 from .readers.jaxtpc_step import JAXTPCStepReader
 from .readers.jaxtpc_sensor import JAXTPCSensorReader
 from .readers.jaxtpc_labl import JAXTPCLablReader
@@ -141,6 +141,17 @@ class JAXTPCDataset(ShardEventDataset):
         over every point, so ask only for what is used. The tables
         (``group``, ``track``, ``particle``, ``interaction``) come with any
         of them. ``None``: no labl.
+    keypoints : tuple[str], 'all' or None
+        Read ``labl`` and add pysupera's keypoints, in 3D, in the detector
+        frame (``pimm_data._keypoints``): ``'all'`` (particle first / last
+        visible point and the interaction vertex), ``'particle'``,
+        ``'fragment'`` (once the labels carry them), or kind names. Each
+        has its time, kind, momentum and object ids (the points'
+        ``instance_particle`` / ``instance_interaction``). With ``step``
+        loaded they are step's second row-space (``keypoint``,
+        ``keypoint_*``), moved by step's geometric transforms with
+        ``coord``; otherwise a part of their own, ``keypoint``. They are not
+        projected to hits: that is the detector simulation's geometry.
     le_is_stuff : bool
         Low-energy scatters are stuff, as in PILArNet, at each level by that
         level's own class: -1 in ``instance_fragment`` where the motif is le,
@@ -178,6 +189,7 @@ class JAXTPCDataset(ShardEventDataset):
         dataset_name='sim',
         volume=None,
         labels=None,
+        keypoints=None,
         le_is_stuff=True,
         momentum='start',
         min_deposits=0,
@@ -220,6 +232,10 @@ class JAXTPCDataset(ShardEventDataset):
                              "labels=.")
         if momentum not in ('start', 'first'):
             raise ValueError(f"momentum={momentum!r}: 'start' or 'first'.")
+        if keypoints is not None:
+            keypoints = _keypoints.expand(keypoints)
+        self._keypoints = keypoints
+        use_labl = labels is not None or keypoints is not None
 
         self._dataset_name = dataset_name
         self._volume = volume
@@ -246,7 +262,7 @@ class JAXTPCDataset(ShardEventDataset):
         self._source_split = split
         if files is not None:
             missing = [m for m in self._modalities if m not in files] + (
-                ['labl'] if labels is not None and 'labl' not in files
+                ['labl'] if use_labl and 'labl' not in files
                 else [])
             if missing:
                 raise ValueError(
@@ -278,7 +294,7 @@ class JAXTPCDataset(ShardEventDataset):
                 num_time_steps=num_time_steps,
                 pedestal_per_plane=pedestal_per_plane)
 
-        if labels is not None:
+        if use_labl:
             self.labl_reader = JAXTPCLablReader(
                 data_root=self._modality_root('labl'), split=split,
                 files=files.get('labl'), dataset_name=dataset_name)
@@ -373,10 +389,16 @@ class JAXTPCDataset(ShardEventDataset):
             for on in ('step', 'hits'):
                 if on in data:
                     _resolve.point_refs(data, on, fix if on == 'hits' else None)
-                    _resolve.resolve(data, on, self._labels,
-                                     momentum=self._momentum,
-                                     le_is_stuff=self._le_is_stuff)
+                    if self._labels:
+                        _resolve.resolve(data, on, self._labels,
+                                         momentum=self._momentum,
+                                         le_is_stuff=self._le_is_stuff)
                     _resolve.drop_point_refs(data[on])
+            if self._keypoints:
+                _keypoints.attach(
+                    data, _keypoints.build(data, self._keypoints,
+                                           le_is_stuff=self._le_is_stuff),
+                    'step' if 'step' in data else 'keypoint')
         return data
 
     # ------------------------------------------------------------------
