@@ -1,10 +1,9 @@
 """Cached per-shard metadata reader (Phase A / A1).
 
-At construction, several readers open the same shard file more than once —
-each reader scans its shards for the present ``event_*`` groups, and the
-sensor reader opens every file again just to detect the readout type. At
-doraemon scale (hundreds of shards × 10–30 ms cold each on SDF) that
-redundancy is the dominant ``__init__`` cost.
+At construction, readers and the joint index read the same shard metadata
+more than once (present events, ``event_id``s, config attrs). At doraemon
+scale (hundreds of shards × 10–30 ms cold each on SDF) that redundancy is the
+dominant ``__init__`` cost.
 
 This memoizes the cheap metadata scan — ``n_events``, the present
 event-number set, and the ``config`` attrs — keyed on ``(path, mtime,
@@ -18,11 +17,10 @@ import os
 import numpy as np
 import h5py
 
-# Event group names. JAXTPC format 1 (and every other writer here) names them
-# ``event_NNN``; JAXTPC format 2 (``config.attrs['format_version'] == 2``,
-# doraemon 1M onward) names them ``entry_NNNNNN``. In both the number is the
-# group's position in the file; format 2 keeps the event's identity in entry
-# attributes and in ``/dprod/events`` instead.
+# Event group names: LUCiD and optical write ``event_NNN``; dprod's files
+# (doraemon) ``entry_NNNNNN``. In both the number is the group's position in
+# the file; dprod keeps the event's identity in entry attributes and in
+# ``/dprod/events``.
 EVENT_PREFIXES = ('event_', 'entry_')
 KEY_FMTS = {'event_': 'event_{:03d}', 'entry_': 'entry_{:06d}'}
 
@@ -37,6 +35,23 @@ def event_number(key):
 
 def is_event_key(key):
     return event_number(key) is not None
+
+
+def _dprod_table(f):
+    """``/dprod/events`` columns (``event_id``, ``job_id``, ``job_event``)
+    when they list exactly the file's entries (its first and last entry
+    exist, the one after does not), else None."""
+    try:
+        ev = f['dprod']['events']
+        table = {c: ev[c][()].astype(np.int64) for c in ('event_id', 'job_id',
+                                                         'job_event')}
+    except KeyError:
+        return None
+    n = len(table['event_id'])
+    if n and f'entry_{0:06d}' in f and f'entry_{n - 1:06d}' in f \
+            and f'entry_{n:06d}' not in f:
+        return table
+    return None
 
 
 def _dprod_event_ids(f, present, prefix):
@@ -59,46 +74,8 @@ def _dprod_event_ids(f, present, prefix):
             ids[int(num)] = int(a['event_id'])
     return ids
 
+
 _CACHE = {}
-_DEPOSIT_CACHE = {}
-
-
-def read_deposit_counts(path):
-    """Per-present-event deposit counts for the ``min_deposits`` filter (F16).
-
-    Returns ``{event_num: {'per_vol': [n_actual per volume id], 'positions':
-    int, 'n_volumes': int}}``, cached by ``(path, mtime_ns, size)``. ``per_vol``
-    is indexed by volume id (0 for an absent volume), so a ``volume=`` filter
-    selects ``per_vol[volume]`` correctly.
-
-    Reading per-event ``n_actual`` attrs is the dominant index-build cost when
-    ``min_deposits>0`` (≈75 ms/file on SDF). Memoizing it lets train/val/test
-    (and tiered medium/high) datasets built over the same shards share one
-    scan instead of repeating it per construction.
-    """
-    st = os.stat(path)
-    key = (path, st.st_mtime_ns, st.st_size)
-    hit = _DEPOSIT_CACHE.get(key)
-    if hit is not None:
-        return hit
-    counts = {}
-    with h5py.File(path, 'r', libver='latest', swmr=True) as f:
-        n_volumes = (int(f['config'].attrs.get('n_volumes', 1))
-                     if 'config' in f else 1)
-        for k in f.keys():
-            num = event_number(k)
-            if num is None:
-                continue
-            evt = f[k]
-            per_vol = [
-                (int(evt[f'volume_{v}'].attrs.get('n_actual', 0))
-                 if f'volume_{v}' in evt else 0)
-                for v in range(n_volumes)]
-            pos = evt['positions'].shape[0] if 'positions' in evt else 0
-            counts[num] = {'per_vol': per_vol, 'positions': pos,
-                           'n_volumes': n_volumes}
-    _DEPOSIT_CACHE[key] = counts
-    return counts
 
 
 def read_shard_meta(path):
@@ -116,18 +93,24 @@ def read_shard_meta(path):
     with h5py.File(path, 'r', libver='latest', swmr=True) as f:
         cfg = f['config'] if 'config' in f else None
         config_attrs = dict(cfg.attrs) if cfg is not None else {}
-        keys = [k for k in f.keys() if is_event_key(k)]
-        present = np.array(sorted(event_number(k) for k in keys),
-                           dtype=np.int64)
-        prefix = 'entry_' if any(k.startswith('entry_') for k in keys) \
-            else 'event_'
-        event_ids = _dprod_event_ids(f, present, prefix)
-        # Per-file stable-identity vector (O(1)/file), if the writer stamped
-        # it; indexable by event number. None when absent — the dataset then
-        # resolves source_event_idx from global_event_offset + event_num
-        # (doraemon), else the bare event number (F1 identity chain). (Real
-        # files also carry a per-event source_event_idx attr, but the identity
-        # resolution does not read it — the config vector is authoritative.)
+        table = _dprod_table(f)
+        if table is not None:
+            # dprod: /dprod/events row k is entry_k, and a job writes every
+            # event or fails, so no gaps; listing the keys (~70 ms per cold
+            # file at 1000 entries) is not needed
+            present = np.arange(len(table['event_id']), dtype=np.int64)
+            prefix, event_ids = 'entry_', table['event_id']
+        else:
+            keys = [k for k in f.keys() if is_event_key(k)]
+            present = np.array(sorted(event_number(k) for k in keys),
+                               dtype=np.int64)
+            prefix = 'entry_' if any(k.startswith('entry_') for k in keys) \
+                else 'event_'
+            event_ids = _dprod_event_ids(f, present, prefix)
+        # Per-file stable-identity vector (LUCiD / optical), if the writer
+        # stamped it; indexable by event number. None when absent: the
+        # identity then comes from global_event_offset + event_num, else the
+        # bare event number. dprod files use event_ids instead.
         sei_vec = None
         if cfg is not None and 'source_event_idx' in cfg:
             sei_vec = cfg['source_event_idx'][()].astype(np.int64)
@@ -135,9 +118,11 @@ def read_shard_meta(path):
         'n_events': int(config_attrs.get('n_events', len(present))),
         'present_events': present,
         'key_fmt': KEY_FMTS[prefix],
-        # Campaign-unique event id per event number (format 2 / dprod
-        # inputs), else None.
+        # Campaign-unique event id per event number (dprod), else None.
         'event_ids': event_ids,
+        # dprod: the edep-sim job and its entry per event number, else None.
+        'job_ids': table['job_id'] if table is not None else None,
+        'job_events': table['job_event'] if table is not None else None,
         'config_attrs': config_attrs,
         'source_event_idx': sei_vec,
         # Identity inputs (F1): file_index is the intrinsic shard id (both
@@ -153,32 +138,51 @@ def read_shard_meta(path):
     return meta
 
 
+class EventFiles:
+    """One h5py handle per shard, opened on first use and kept.
+
+    Positionally aligned with ``h5_files`` / ``indices``. A shard with no
+    events (one that failed to open during the index build: a dangling
+    symlink, a corrupt file) is ``None`` and never opened, so it cannot take
+    the reader down (F17). A shard that contributes events but cannot be
+    opened raises when first read. Opening lazily keeps a worker's handles to
+    the shards it reads (a campaign has thousands of files)."""
+
+    def __init__(self, h5_files, indices):
+        self._paths = list(h5_files)
+        self._empty = [i < len(indices) and len(indices[i]) == 0
+                       for i in range(len(self._paths))]
+        self._open = {}
+
+    def __len__(self):
+        return len(self._paths)
+
+    def __getitem__(self, i):
+        if self._empty[i]:
+            return None
+        f = self._open.get(i)
+        if f is None:
+            f = self._open[i] = h5py.File(self._paths[i], 'r',
+                                          libver='latest', swmr=True)
+        return f
+
+    def __iter__(self):
+        return (self[i] for i in range(len(self)))
+
+    def close(self):
+        for f in self._open.values():
+            try:
+                f.close()
+            except Exception:
+                pass
+        self._open = {}
+
+
 def open_event_files(h5_files, indices):
-    """Open one h5py handle per shard, skipping shards with no events (F17).
-
-    A shard that failed to open during index build (dangling symlink, corrupt
-    file) gets an *empty* entry in ``indices``. ``searchsorted`` over the
-    cumulative lengths never lands on a zero-length shard, so ``_locate_event``
-    never dereferences its handle — which means eagerly opening every globbed
-    path at worker init is the only thing that turns one dangling shard into a
-    crash that takes down the whole reader. Returning ``None`` for those shards
-    keeps the rest of the dataset usable. Handles stay positionally aligned
-    with ``h5_files`` / ``indices``.
-
-    A shard that *does* contribute events but cannot be opened still raises
-    here — that is a real error (its indexed events are unreadable), not the
-    silent-truncation case this guards against.
-    """
-    handles = []
-    for i, p in enumerate(h5_files):
-        if i < len(indices) and len(indices[i]) == 0:
-            handles.append(None)
-            continue
-        handles.append(h5py.File(p, 'r', libver='latest', swmr=True))
-    return handles
+    """Handles for a reader's shards (:class:`EventFiles`)."""
+    return EventFiles(h5_files, indices)
 
 
 def clear_cache():
     """Drop all memoized shard metadata (test isolation / freed handles)."""
     _CACHE.clear()
-    _DEPOSIT_CACHE.clear()

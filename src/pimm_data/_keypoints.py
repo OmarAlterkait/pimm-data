@@ -15,20 +15,16 @@ kind                point
                     time: generator truth; a neutral-led interaction has
                     no charge there)
 ``fragment_first``  / ``fragment_last``: the same per fragment
-                    (pysupera's label file, production v1, onward)
 ==================  ===================================================
 
 Fragment points: pysupera stores one first / last point per row. A row that
 heads an instance holds the instance's; every other fragment row its own.
 So a fragment that heads an instance has its own point only when the
 instance has no other non-LE fragment (then the two are the same steps);
-otherwise it has no fragment keypoint. labl files made before production v1
-hold points on instance rows only, and ``fragment_*`` raises on them.
+otherwise it has no fragment keypoint.
 
-Keypoints are never computed from deposits: step times are float16 and its
-rows are in position order, so pysupera's own choice of the first / last
-step cannot be redone exactly (88-90% agreement on the doraemon sample).
-They are not projected to a readout either: a 2D (wire, tick) or pixel
+Keypoints are pysupera's, never recomputed from the steps. They are not
+projected to a readout either: a 2D (wire, tick) or pixel
 (py, pz, tick) keypoint depends on the detector simulation's geometry, which
 belongs to it, not to the loader.
 
@@ -89,14 +85,9 @@ def expand(keypoints):
     return tuple(dict.fromkeys(out))
 
 
-def _object_points(part, which, level, le_is_stuff, fragment_points=False):
+def _object_points(part, which, level, le_is_stuff):
     """Rows, positions (n, 4: x, y, z, t ns) and momenta of one level's
     ``which`` ('first' / 'last') keypoints."""
-    if level == 'fragment' and not fragment_points:
-        raise ValueError(
-            f"keypoint fragment_{which}: these labels hold first / last points "
-            "on instance rows only (labl before production v1); fragment "
-            "points come with pysupera's label file")
     pos = np.asarray(part[f'{which}_pos'], np.float64)
     mom = np.asarray(part[f'{which}_mom'], np.float64) \
         if f'{which}_mom' in part else np.full_like(pos, np.nan)
@@ -120,11 +111,9 @@ def _object_points(part, which, level, le_is_stuff, fragment_points=False):
     return r, pos[r], mom[r, :3]
 
 
-def build(data, kinds, le_is_stuff=True, fragment_points=False):
+def build(data, kinds, le_is_stuff=True):
     """The keypoint columns (see the module docstring) of one event, from its
-    ``particle`` / ``interaction`` tables. Empty (K = 0) without them.
-    ``fragment_points``: the labels hold fragment rows' own points
-    (pysupera's label file)."""
+    ``particle`` / ``interaction`` tables. Empty (K = 0) without them."""
     part, inter = data.get('particle'), data.get('interaction')
     pos, t, kind, prt, frg, itr, mom = [], [], [], [], [], [], []
     if part is not None:
@@ -134,8 +123,7 @@ def build(data, kinds, le_is_stuff=True, fragment_points=False):
             if k == 'vertex':
                 continue
             level, which = k.split('_')
-            r, p, m = _object_points(part, which, level, le_is_stuff,
-                                     fragment_points)
+            r, p, m = _object_points(part, which, level, le_is_stuff)
             pos.append(p[:, :3])
             t.append(p[:, 3] / 1000.0)
             kind.append(np.full(len(r), KINDS.index(k)))

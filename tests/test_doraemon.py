@@ -1,0 +1,418 @@
+"""The doraemon production read as written: checked against the raw files.
+
+- steps: edep-sim's every step, joined to step_deposit's volume, group,
+  charge and in_window; steps in no volume get none; a group's steps carry
+  its fragment's Geant4 track;
+- hits: cells = centre + offset, charge x scale_factor, groups the volume's;
+  a hit's labels are its group's;
+- per-group label resolution equals the per-point one;
+- fragment keypoints follow pysupera's rule;
+- ``in_window_only``, ``volume=``, tasks of several edep-sim jobs, and the
+  errors (missing step file, missing task file, mismatched files).
+"""
+
+import glob
+import os
+import shutil
+
+import h5py
+import numpy as np
+import pytest
+
+from pimm_data import JAXTPCDataset, production_files
+from pimm_data import _resolve
+from pimm_data._keypoints import KINDS
+from pimm_data._shard_meta import clear_cache
+from pimm_data.testing import (PRODUCTION_OUTSIDE, make_production_sample,
+                               production_task)
+
+N_EVENTS, N_TASKS, MERGE = 3, 2, 2
+
+
+@pytest.fixture(scope='module', params=['wire', 'pixel'])
+def sample(request, tmp_path_factory):
+    clear_cache()
+    ro = request.param
+    data = make_production_sample(str(tmp_path_factory.mktemp(f'doraemon_{ro}')),
+                                  ro, n_events=N_EVENTS, n_tasks=N_TASKS,
+                                  merge=MERGE)
+    return ro, data
+
+
+def _ds(sample, **kw):
+    ro, data = sample
+    kw.setdefault('modalities', ('step', 'hits'))
+    return JAXTPCDataset(data, ro, **kw)
+
+
+def _raw(ds, i):
+    """Event i's raw step entry and step_deposit entry (h5py groups)."""
+    r = ds.step_deposit_reader
+    fi, num = r.locate(i)
+    sd = h5py.File(r.h5_files[fi], 'r')[f'entry_{num:06d}']
+    eid, job, je = (int(sd.attrs[k]) for k in ('event_id', 'job_id', 'job_event'))
+    path = [p for p in ds.step_reader.h5_files if f'j{job:06d}-{job:06d}' in p][0]
+    st = h5py.File(path, 'r')[f'entry_{je:06d}']
+    assert int(st.attrs['event_id']) == eid
+    return eid, st, sd
+
+
+def test_steps_join_step_deposit(sample):
+    ds = _ds(sample, modalities=('step',), labels='all')
+    assert len(ds) == N_EVENTS * N_TASKS
+    merged = 0
+    for i in range(len(ds)):
+        x = ds.get_data(i)
+        s = x['step']
+        eid, st, sd = _raw(ds, i)
+        np.testing.assert_array_equal(s['coord'], st['positions'][()])
+        np.testing.assert_array_equal(s['track_id'][:, 0], st['track_id'][()])
+        base = 0
+        seen = np.zeros(len(s['coord']), bool)
+        for v in sorted(int(k.split('_')[1]) for k in sd if k.startswith('volume_')):
+            g = sd[f'volume_{v}']
+            rows = np.cumsum(g['step_index'][()].astype(np.int64))
+            runs = g['group_runs'][()].astype(np.int64)
+            np.testing.assert_array_equal(s['volume_id'][rows, 0], v)
+            np.testing.assert_array_equal(
+                s['group'][rows], base + np.repeat(np.arange(len(runs)), runs))
+            np.testing.assert_allclose(s['charge'][rows, 0], g['charge'][()])
+            np.testing.assert_array_equal(s['in_window'][rows, 0],
+                                          g['in_window'][()] != 0)
+            base += len(runs)
+            seen[rows] = True
+        assert (~seen).sum() == sum(PRODUCTION_OUTSIDE)
+        assert (s['volume_id'][~seen] == -1).all() and (s['group'][~seen] == -1).all()
+        assert np.isnan(s['charge'][~seen]).all()
+        assert (s['instance_particle'][~seen] == -1).all()
+        assert len(x['group']['volume']) == base
+        # the volumes' rows interleave in the step file (Geant4 order)
+        v = s['volume_id'][:, 0]
+        inside = v[v >= 0]
+        assert (np.diff(inside) != 0).sum() > len(np.unique(inside)) - 1
+        # a group's steps carry one track: the fragment's own, or one it merged
+        ok = s['group'] >= 0
+        fr = x['group']['fragment'][s['group'][ok]]
+        own = fr >= 0
+        same = x['particle']['track_id'][fr[own]] == s['track_id'][ok, 0][own]
+        merged += int((~same).sum())
+        for gg in np.unique(s['group'][ok]):
+            assert len(np.unique(s['track_id'][s['group'] == gg])) == 1
+        # qs: each group's steps share its charge
+        q = np.bincount(s['group'][ok], weights=s['qs'][ok, 0])
+        np.testing.assert_allclose(q[q > 0], 1.0, rtol=1e-5)
+    assert merged > 0                 # some groups carry a track the fragment merged
+
+
+def test_hits_decode_and_labels(sample):
+    ro = sample[0]
+    ds = _ds(sample, modalities=('hits',), labels='all')
+    coords = ('py', 'pz', 'time') if ro == 'pixel' else ('wire', 'time')
+    for i in range(len(ds)):
+        x = ds.get_data(i)
+        h = x['hits']
+        fi, num = ds.hits_reader.locate(i)
+        ev = h5py.File(ds.hits_reader.h5_files[fi], 'r')[f'entry_{num:06d}']
+        base, b = {}, 0
+        for v in sorted(int(k.split('_')[1]) for k in ev):
+            base[v] = b
+            b += int((x['group']['volume'] == v).sum())
+        cells, groups, charge = [], [], []
+        for plane in h['planes']:
+            v, pk = int(plane.split('_')[1]), plane.split('_', 2)[2]
+            g = ev[f'volume_{v}/{pk}']
+            n = g['group_sizes'][()].astype(np.int64)
+            cells.append(np.stack([np.repeat(g[f'group_center_{c}'][()], n)
+                                   + g[f'offset_{c}'][()] for c in coords], 1))
+            groups.append(np.repeat(g['group_ids'][()] - 1, n) + base[v])
+            charge.append(g['charge'][()] * g['charge'].attrs['scale_factor'])
+        np.testing.assert_array_equal(h['coord'], np.concatenate(cells))
+        np.testing.assert_array_equal(h['group'], np.concatenate(groups))
+        np.testing.assert_allclose(h['energy'][:, 0], np.concatenate(charge),
+                                   rtol=1e-6)
+        # a hit's labels are its group's
+        frag = x['group']['fragment'][h['group']]
+        le = x['particle']['is_le'][np.maximum(frag, 0)] == 1
+        np.testing.assert_array_equal(h['instance_fragment'][:, 0],
+                                      np.where((frag < 0) | le, -1, frag))
+
+
+def test_resolve_by_group_equals_per_point(sample):
+    keys = ('segment_motif', 'segment_pid', 'instance_fragment',
+            'instance_particle', 'instance_interaction', 'momentum',
+            'vertex', 'segment_pdg', 'is_primary')
+    ds = _ds(sample, labels=keys)
+    for i in range(2):
+        x = ds.get_data(i)
+        for on in ('step', 'hits'):
+            got = {k: x[on].pop(k) for k in keys}
+            _resolve.resolve(x, on, keys)
+            for k in keys:
+                np.testing.assert_array_equal(got[k], x[on][k], err_msg=f'{on} {k}')
+
+
+def test_fragment_keypoints_follow_pysupera(sample):
+    """Fixture rows: fragments 0..5 (2 and 5 LE); instance 0 has non-LE
+    fragments 0, 3, 4 (head 0 holds the instance's point), instance 1 has 1
+    and the LE 5 (head 1 holds its own)."""
+    for stuff, want in ((True, [1, 3, 4]), (False, [1, 2, 3, 4, 5])):
+        ds = _ds(sample, modalities=('step',), labels='all',
+                 keypoints=('all', 'fragment'), le_is_stuff=stuff)
+        for i in range(len(ds)):
+            x = ds.get_data(i)
+            s, p = x['step'], x['particle']
+            kind = s['keypoint_kind'][:, 0]
+            for which in ('first', 'last'):
+                m = kind == KINDS.index(f'fragment_{which}')
+                fr = s['keypoint_fragment'][m, 0]
+                fin = np.isfinite(p[f'{which}_pos'][:, 0])
+                assert sorted(fr.tolist()) == [r for r in want if fin[r]]
+                np.testing.assert_allclose(s['keypoint'][m],
+                                           p[f'{which}_pos'][fr, :3])
+                np.testing.assert_array_equal(s['keypoint_particle'][m, 0],
+                                              p['fragment_instance'][fr])
+                # a fragment's first / last point is one of its own steps
+                for k, r in zip(np.flatnonzero(m), fr):
+                    mine = s['coord'][s['instance_fragment'][:, 0] == r] if stuff \
+                        else s['coord'][x['group']['fragment'][
+                            np.maximum(s['group'], 0)] == r]
+                    assert np.abs(mine - s['keypoint'][k]).sum(1).min() < 1e-3
+            assert (s['keypoint_fragment'][kind < 3] == -1).all()
+
+
+def test_in_window_only_and_volume(sample):
+    full = _ds(sample, modalities=('step',), labels='all')
+    inw = _ds(sample, modalities=('step',), labels='all', in_window_only=True)
+    v1 = _ds(sample, modalities=('step', 'hits'), labels='all', volume=1)
+    for i in range(2):
+        a, b, c = full.get_data(i), inw.get_data(i), v1.get_data(i)
+        keep = a['step']['in_window'][:, 0] == 1
+        assert 0 < keep.sum() < len(keep)
+        np.testing.assert_array_equal(b['step']['coord'], a['step']['coord'][keep])
+        np.testing.assert_array_equal(b['step']['instance_particle'],
+                                      a['step']['instance_particle'][keep])
+        m = a['step']['volume_id'][:, 0] == 1
+        np.testing.assert_array_equal(c['step']['coord'], a['step']['coord'][m])
+        np.testing.assert_array_equal(c['step']['instance_fragment'],
+                                      a['step']['instance_fragment'][m])
+        assert set(c['group']['volume'].tolist()) == {1}
+        assert all(p.startswith('volume_1_') for p in c['hits']['planes'])
+        assert (c['step']['group'] < len(c['group']['volume'])).all()
+
+
+def test_step_and_hits_share_groups_without_labels(sample):
+    ds = _ds(sample, modalities=('step', 'hits'))
+    for i in range(len(ds)):
+        x = ds.get_data(i)
+        assert 'particle' not in x and 'fragment' not in x['group']
+        g = x['hits']['group']
+        assert (g >= 0).all() and g.max() < len(x['group']['volume'])
+        # hits name groups that have steps
+        assert np.isin(g, x['step']['group']).all()
+    x = _ds(sample, modalities=('hits',)).get_data(0)
+    assert (x['hits']['group'] >= 0).all()
+
+
+def test_sensor(sample):
+    ro, data = sample
+    ds = _ds(sample, modalities=('sensor',))
+    x = ds.get_data(0)['sensor']
+    assert x['coord'].shape[1] == (3 if ro == 'pixel' else 2)
+    planes = x['planes']
+    assert planes == sorted(planes) and len(planes) == (2 if ro == 'pixel' else 6)
+    if ro == 'wire':
+        assert set(x['shape']) == set(planes)
+        assert (x['coord'][:, 0] < np.array([x['shape'][p][0] for p in planes])[
+            x['plane_id'][:, 0]]).all()
+        assert (x['energy'] < 0).any()          # bipolar induction, pedestal off
+        ped = x['pedestal']
+        for p in planes:
+            v, pk = p.split('_')[1], p.split('_', 2)[2]
+            fi, num = ds.sensor_reader.locate(0)
+            with h5py.File(ds.sensor_reader.h5_files[fi], 'r') as f:
+                g = f[f'entry_{num:06d}/volume_{v}/{pk}']
+                np.testing.assert_array_equal(
+                    x['raw'][p]['value'],
+                    g['values'][()].astype(np.float32) - g.attrs['pedestal'])
+                assert ped[p] == g.attrs['pedestal']
+
+
+def test_tasks_jobs_and_errors(sample, tmp_path):
+    ro, data = sample
+    ds = _ds(sample, modalities=('step', 'sensor', 'hits'), labels='all')
+    names = [os.path.basename(r.h5_files[0]) for n, r in ds._readers_named()
+             if n != 'step']
+    assert all(production_task(0, MERGE) in n for n in names), names
+    assert len(ds.step_reader.h5_files) == MERGE * N_TASKS   # one per job
+    ids = [ds.step_deposit_reader.event_id_of(i) for i in range(len(ds))]
+    assert ids == [ds.label_reader.event_id_of(i) for i in range(len(ds))]
+    assert len(set(ids)) == len(ids)
+    # one task: its jobs' step files only
+    t1 = production_task(1, MERGE)
+    one = production_files(data, ro, tasks=t1)
+    assert [os.path.basename(p) for p in one['step']] == [
+        'edepsim_j000002-000002_step.h5', 'edepsim_j000003-000003_step.h5']
+    assert len(JAXTPCDataset(data, ro, tasks=[t1], modalities=('step',))) == N_EVENTS
+    with pytest.raises(ValueError, match='in_window_only'):
+        JAXTPCDataset(data, ro, modalities=('hits',), in_window_only=True)
+    with pytest.raises(ValueError, match='no .*files'):
+        JAXTPCDataset(data, ro, tasks='j999999-*', modalities=('hits',))
+
+
+def _copy(data, tmp_path):
+    copy = str(tmp_path / 'data')
+    shutil.copytree(data, copy)
+    clear_cache()
+    return copy
+
+
+def test_missing_files_are_refused(sample, tmp_path):
+    ro, data = sample
+    # a job's step file missing: refused, not misread
+    copy = _copy(data, tmp_path / 'a')
+    os.remove(production_files(copy, ro)['step'][1])
+    with pytest.raises(ValueError, match='no edep-sim step file'):
+        JAXTPCDataset(copy, ro, modalities=('step',))
+    # a task's label file missing: refused, or read without that task
+    copy = _copy(data, tmp_path / 'b')
+    os.remove(production_files(copy, ro)['label'][1])
+    with pytest.raises(ValueError, match='shard mismatch'):
+        JAXTPCDataset(copy, ro, labels='all')
+    part = JAXTPCDataset(copy, ro, labels='all', allow_partial=True)
+    assert len(part) == N_EVENTS
+
+
+def test_label_from_another_event_is_refused(sample, tmp_path):
+    ro, data = sample
+    copy = _copy(data, tmp_path)
+    lab = glob.glob(os.path.join(copy, f'supera_{ro}', '*', '*', '*.h5'))[0]
+    with h5py.File(lab, 'r+') as f:
+        g = f['entry_000000/volume_0']
+        a = g['fragment_id'][()]
+        del g['fragment_id']
+        g.create_dataset('fragment_id', data=a[:-1])
+    ds = JAXTPCDataset(copy, ro, modalities=('step',), labels='all')
+    with pytest.raises(ValueError, match='not the same event'):
+        for i in range(len(ds)):
+            ds.get_data(i)
+
+
+def _thin_sensor(data, ro, tmp_path):
+    """A copy whose sensor lacks every third cell: hits off the sensor."""
+    copy = _copy(data, tmp_path)
+    coords = ('py', 'pz', 'time') if ro == 'pixel' else ('wire', 'time')
+    for path in production_files(copy, ro)['sensor']:
+        with h5py.File(path, 'r+') as f:
+            planes = [f'{e}/{v}/{pk}' for e in f if e.startswith('entry_')
+                      for v in f[e] for pk in f[e][v]]
+            for name in planes:
+                g = f[name]
+                keep = np.arange(len(g['values'])) % 3 != 1
+                for c in coords:
+                    a = (np.cumsum(g[f'delta_{c}'][()].astype(np.int64))
+                         + int(g.attrs[f'{c}_start']))[keep]
+                    g.attrs[f'{c}_start'] = int(a[0])
+                    del g[f'delta_{c}']
+                    g[f'delta_{c}'] = np.diff(a, prepend=a[0]).astype(np.int16)
+                val = g['values'][()][keep]
+                del g['values']
+                g['values'] = val
+    return copy
+
+
+def _cells(part):
+    """(plane_id, *coord) per row."""
+    return [tuple(r) for r in np.concatenate(
+        [part['plane_id'], part['coord'].astype(np.int64)], 1).tolist()]
+
+
+def test_hits_on_sensor_only(sample, tmp_path):
+    ro, data = sample
+    copy = _thin_sensor(data, ro, tmp_path)
+    full = JAXTPCDataset(copy, ro, modalities=('hits', 'sensor'), labels='all')
+    on = JAXTPCDataset(copy, ro, modalities=('hits',), labels='all',
+                       hits_on_sensor_only=True)
+    dropped = 0
+    for i in range(len(full)):
+        a, b = full.get_data(i), on.get_data(i)
+        assert a['hits']['planes'] == a['sensor']['planes']
+        sensor = set(_cells(a['sensor']))
+        keep = np.array([c in sensor for c in _cells(a['hits'])])
+        dropped += int((~keep).sum())
+        for k in ('coord', 'energy', 'group', 'instance_particle',
+                  'segment_motif'):
+            np.testing.assert_array_equal(b['hits'][k], a['hits'][k][keep])
+        np.testing.assert_array_equal(b['group']['fragment'],
+                                      a['group']['fragment'])
+    assert dropped > 0
+    with pytest.raises(ValueError, match='hits_on_sensor_only'):
+        JAXTPCDataset(copy, ro, modalities=('sensor',), hits_on_sensor_only=True)
+
+
+def _top_hit(h):
+    """cell -> (|charge|, group) of its largest-|charge| hit."""
+    best = {}
+    for c, q, g in zip(_cells(h), np.abs(h['energy'][:, 0]), h['group']):
+        if c not in best or q > best[c][0]:
+            best[c] = (q, g)
+    return best
+
+
+def test_sensor_group(sample, tmp_path):
+    ro, data = sample
+    copy = _thin_sensor(data, ro, tmp_path)
+    ds = JAXTPCDataset(copy, ro, modalities=('hits', 'sensor'), labels='all',
+                       sensor_group=True)
+    alone = JAXTPCDataset(copy, ro, modalities=('sensor',), labels='all',
+                          sensor_group=True)
+    n_none = 0
+    for i in range(len(ds)):
+        x = ds.get_data(i)
+        h, s = x['hits'], x['sensor']
+        assert s['_roles']['group'] == ('ref', 'group')
+        best = _top_hit(h)
+        want = np.array([best[c][1] if c in best else -1 for c in _cells(s)])
+        np.testing.assert_array_equal(s['group'], want)
+        n_none += int((want == -1).sum())
+        # a cell's labels are its group's, as for hits
+        got = {k: s.pop(k) for k in ('instance_particle', 'segment_motif')}
+        _resolve.resolve(x, 'sensor', tuple(got))
+        for k, v in got.items():
+            np.testing.assert_array_equal(v, s[k], err_msg=k)
+        y = alone.get_data(i)
+        assert 'hits' not in y
+        np.testing.assert_array_equal(y['sensor']['group'], s['group'])
+        np.testing.assert_array_equal(y['sensor']['segment_motif'],
+                                      s['segment_motif'])
+    assert n_none > 0                   # the fixture's extra cells have no hit
+    with pytest.raises(ValueError, match='sensor_group'):
+        JAXTPCDataset(copy, ro, modalities=('hits',), sensor_group=True)
+
+
+def test_sensor_from_hits(sample, tmp_path):
+    ro, data = sample
+    if ro == 'wire':
+        with pytest.raises(ValueError, match='sensor_from_hits'):
+            JAXTPCDataset(data, ro, modalities=('sensor',), sensor_from_hits=0)
+        return
+    copy = _copy(data, tmp_path)
+    for p in production_files(copy, ro)['sensor']:
+        os.remove(p)                    # never opened
+    hits = JAXTPCDataset(copy, ro, modalities=('hits',), labels='all')
+    for thr in (0.0, 1000.0):
+        ds = JAXTPCDataset(copy, ro, modalities=('sensor',), labels='all',
+                           sensor_from_hits=thr)
+        assert ds.sensor_reader is None
+        for i in range(len(ds)):
+            h, s = hits.get_data(i)['hits'], ds.get_data(i)['sensor']
+            assert s['planes'] == h['planes'] and s['coord'].shape[1] == 3
+            tot = {}
+            for c, q in zip(_cells(h), h['energy'][:, 0].tolist()):
+                tot[c] = tot.get(c, 0.0) + q
+            want = sorted(c for c, q in tot.items() if abs(q) >= thr)
+            assert _cells(s) == want
+            np.testing.assert_allclose(s['energy'][:, 0],
+                                       [tot[c] for c in want], rtol=1e-5)
+            best = _top_hit(h)
+            np.testing.assert_array_equal(s['group'], [best[c][1] for c in want])
+            assert 'segment_motif' in s and 'raw' in s

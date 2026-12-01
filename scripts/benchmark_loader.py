@@ -388,10 +388,12 @@ def main():
                    help='Which dataset/loader to benchmark (default: lucid)')
     p.add_argument('--data-root', default=None,
                    help='Dataset root. Default: WAND GENIE numu (lucid) or '
-                        'doraemon (jaxtpc).')
+                        'the doraemon campaign data/ dir (jaxtpc; '
+                        'DORAEMON_ROOT, readout DORAEMON_READOUT).')
     p.add_argument('--split', default=None,
-                   help='Split subdir under each modality dir. Default: "" '
-                        '(lucid) or the doraemon run (jaxtpc).')
+                   help='lucid: split subdir under each modality dir '
+                        '(default ""). jaxtpc: task pattern (default one '
+                        'task, j000000-000004).')
     p.add_argument('--transform-variant', default='loading_only',
                    choices=['loading_only', 'collect_first', 'totensor_first'],
                    help='Collect/ToTensor ordering (see _profile_common.'

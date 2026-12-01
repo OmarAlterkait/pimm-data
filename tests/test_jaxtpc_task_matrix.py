@@ -1,9 +1,10 @@
 """What JAXTPCDataset emits for every modality set, with and without labels.
 
 Point clouds are the modalities asked for. ``group`` (the JAXTPC group, the
-key step and hits share) exists whenever something defines it: hits, or
-labl. The label tables and the named per-point labels come with ``labels=``
-only, and only on step/hits. No bare top-level point keys.
+key step and hits share) exists whenever something defines it: step (its
+step_deposit), hits, or the label file. The label tables and the named
+per-point labels come with ``labels=`` only, and only on step/hits. No bare
+top-level point keys.
 """
 
 from itertools import combinations
@@ -13,15 +14,15 @@ import numpy as np
 import pytest
 
 from pimm_data import JAXTPCDataset
+from pimm_data._resolve import MOTIF_NAMES
 
 MODS = ('step', 'sensor', 'hits')
 COMBOS = [c for n in (1, 2, 3) for c in combinations(MODS, n)]
-TABLES = {'track', 'particle', 'interaction'}
+TABLES = {'particle', 'interaction'}
 
 
 def make_ds(root, modalities, **kw):
-    return JAXTPCDataset(data_root=root, split='', dataset_name='sim',
-                         modalities=modalities, **kw)
+    return JAXTPCDataset(root, 'wire', modalities=modalities, **kw)
 
 
 def _cases():
@@ -34,7 +35,7 @@ def _cases():
 @pytest.mark.parametrize('mods,labels', list(_cases()), ids=str)
 def test_matrix(jaxtpc_data_root, mods, labels):
     d = make_ds(jaxtpc_data_root, mods, labels=labels).get_data(0)
-    grouped = 'hits' in mods or labels is not None
+    grouped = bool({'step', 'hits'} & set(mods)) or labels is not None
     want = set(mods) | ({'group'} if grouped else set()) \
         | (TABLES if labels else set())
     assert set(d) - {'name', 'split'} == want
@@ -66,10 +67,14 @@ def test_matrix(jaxtpc_data_root, mods, labels):
     (dict(modalities=('step',), labels=()), 'labels='),
     (dict(modalities=('step',), momentum='first'), 'needs labels='),
     (dict(modalities=('step',), labels='momentum', momentum='end'), 'momentum'),
+    (dict(modalities=('step',), readout='both'), 'readout='),
+    (dict(modalities=('hits',), in_window_only=True), 'in_window_only'),
+    (dict(modalities=('step',), tasks='j999999-*'), 'no'),
 ])
 def test_rejected(jaxtpc_data_root, kw, match):
+    kw.setdefault('readout', 'wire')
     with pytest.raises(ValueError, match=match):
-        JAXTPCDataset(data_root=jaxtpc_data_root, split='', **kw)
+        JAXTPCDataset(jaxtpc_data_root, **kw)
 
 
 def test_labels_are_exactly_what_is_asked(jaxtpc_data_root):
@@ -95,14 +100,24 @@ def test_labels_are_exactly_what_is_asked(jaxtpc_data_root):
         assert {'segment_pdg', 'is_primary', 'momentum', 'vertex'} <= set(obj[on])
 
 
-def test_pid_is_constant_on_particles_motif_on_fragments(jaxtpc_data_root):
-    """The panoptic pairs: a class is a property of one instance level."""
+@pytest.mark.parametrize('le_is_stuff', [True, False])
+def test_pid_is_constant_on_particles_motif_on_fragments(jaxtpc_data_root,
+                                                        le_is_stuff):
+    """The panoptic pairs: a class is a property of one instance level. With
+    le_is_stuff=False an LE fragment keeps its particle's instance but its
+    points are pid le (pysupera puts LE fragments in non-LE particles), so
+    the particle pair holds on the non-LE points."""
     s = make_ds(jaxtpc_data_root, ('step',), labels='all',
-                le_is_stuff=False).get_data(0)['step']
+                le_is_stuff=le_is_stuff).get_data(0)['step']
+    le = s['segment_motif'][:, 0] == MOTIF_NAMES.index('le')
+    if le_is_stuff:
+        assert (s['instance_fragment'][le, 0] == -1).all()
     for cls, inst in (('segment_motif', 'instance_fragment'),
                       ('segment_pid', 'instance_particle'),
                       ('segment_pid', 'instance_fragment')):
         c, i = s[cls][:, 0], s[inst][:, 0]
+        if not le_is_stuff and inst == 'instance_particle':
+            c, i = c[~le], i[~le]
         for r in np.unique(i[i >= 0]):
             assert len(np.unique(c[i == r])) == 1, (cls, inst, r)
 
@@ -157,8 +172,15 @@ def test_bare_collect_batches_like_the_namespaced_form(jaxtpc_data_root):
         for k in ('coord', 'feat') + lab:
             assert torch.equal(b[k], n[f'step_{k}']), (k, mix)
     raw = make_ds(jaxtpc_data_root, ('step',))
+    # an un-Collected part carries no batch roles: its arrays, cut to one
+    # length so the default collate stacks them
+    n = min(len(raw[i]['step']['coord']) for i in range(2))
+
+    def bare_step(i):
+        return {k: v[:n] for k, v in raw[i]['step'].items()
+                if isinstance(v, np.ndarray) and len(v) == len(raw[i]['step']['coord'])}
     with _pt.raises(ValueError, match='_roles'):
-        Mix3D(prob=1.0)(collate_fn([dict(raw[0]['step']), dict(raw[1]['step'])]))
+        Mix3D(prob=1.0)(collate_fn([bare_step(0), bare_step(1)]))
 
 
 def test_hard_example_crop_reads_a_named_label(jaxtpc_data_root):

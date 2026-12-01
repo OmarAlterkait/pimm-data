@@ -2,8 +2,8 @@
 
 :class:`~pimm_data.jaxtpc.JAXTPCDataset` and
 :class:`~pimm_data.lucid.LUCiDDataset` both compose per-modality shard readers
-(step / sensor / hits / labl), build one joint cross-modality event index
-(Phase A / D42), and expose the same minimal ``torch.utils.data.Dataset``
+(step / sensor / hits / labels), build one joint cross-modality event index,
+and expose the same minimal ``torch.utils.data.Dataset``
 surface (``__getitem__`` → transform pipeline, ``__len__``). That wiring lives
 here once; each subclass supplies only its reader construction (``__init__``)
 and its per-modality ``_build_*`` cloud builders / label model.
@@ -13,14 +13,13 @@ directly): the detector datasets never used a generic npy loader, cache, or
 test-time augmentation path.
 
 A subclass must, in ``__init__`` (before ``super().__init__``): set
-``_modalities`` / ``_max_len`` / ``_allow_partial`` / ``_source_data_root``,
-create the ``{step,sensor,hits,labl}_reader`` attrs (None when absent), set
-``_canonical_reader`` (the reader whose file names label events), and call
-``self._build_joint_index(source_label, filter_label)``. It must also define
+``_modalities`` / ``_max_len`` / ``_allow_partial``, create a
+``<name>_reader`` attr per ``VALID_MODALITIES`` / ``EXTRA_READERS`` entry
+(None when absent), set ``_canonical_reader`` (the reader whose file names
+label events), and call ``self._build_joint_index(source_label, ...)``. It must also define
 ``get_data(idx)`` returning the nested per-modality sample dict.
 """
 
-import glob
 import os
 import logging
 
@@ -97,39 +96,8 @@ class ShardEventDataset(Dataset):
         mod_dir = os.path.join(self._source_data_root, modality)
         return mod_dir if os.path.isdir(mod_dir) else self._source_data_root
 
-    def _expand_runs(self, runs, modalities):
-        """Resolve a ``runs=`` argument to an explicit list of run names.
-
-        A string is a glob pattern (``'run_*'`` / ``'*'``) expanded ONCE
-        (sorted) against the first loaded modality root that yields run
-        directories, then the same explicit list is handed to every reader —
-        per-modality expansion could silently diverge and positionally
-        desync the joint index. A list/tuple is taken verbatim
-        (caller-chosen order)."""
-        if isinstance(runs, str):
-            tried = []
-            for m in modalities:
-                root = self._modality_root(m)
-                # Relative to the root, not the basename, so a nested pattern
-                # ('j*/*': doraemon's per-1000-job buckets of task dirs)
-                # names runs uniquely. One level deep, the two agree.
-                expanded = sorted(
-                    os.path.relpath(p.rstrip(os.sep), root)
-                    for p in glob.glob(os.path.join(root, runs))
-                    if os.path.isdir(p))
-                if expanded:
-                    return expanded
-                tried.append(root)
-            raise FileNotFoundError(
-                f"runs={runs!r} matched no run directories under any "
-                f"modality root: {tried}")
-        runs = list(runs)
-        if not runs:
-            raise ValueError("runs= must name at least one run")
-        return runs
-
-    #: Readers a dataset opens beyond its modalities (JAXTPC's ``labl``, read
-    #: when labels are asked for), aligned by the joint index like the rest.
+    #: Readers a dataset opens beyond its modalities (JAXTPC's ``label`` and
+    #: ``step_deposit``), aligned by the joint index like the rest.
     EXTRA_READERS = ()
 
     def _readers_named(self):
@@ -141,16 +109,19 @@ class ShardEventDataset(Dataset):
         return [(m, getattr(self, f'{m}_reader')) for m in names
                 if getattr(self, f'{m}_reader', None) is not None]
 
-    def _build_joint_index(self, source_label, filter_label=''):
+    def _build_joint_index(self, source_label, filter_label='', exclude=()):
         """Build one joint cross-modality event index, injected into every
         reader so a global idx maps to the SAME physics event in all
-        modalities (Phase A / D42 — see :mod:`pimm_data._joint_index`)."""
+        modalities (see :mod:`pimm_data._joint_index`). ``exclude``: readers
+        not paired by shard (JAXTPC's step, found by ``event_id``)."""
         self._n_events = build_joint_index(
-            self._readers_named(), allow_partial=self._allow_partial,
+            [(n, r) for n, r in self._readers_named() if n not in exclude],
+            allow_partial=self._allow_partial,
             source_label=source_label, filter_label=filter_label)
         #: what wrote each modality (see pimm_data._provenance)
-        self.provenance = collect_provenance(self._readers_named(),
-                                             source_label)
+        self.provenance = collect_provenance(
+            [(n, r) for n, r in self._readers_named() if n not in exclude],
+            source_label)
 
     def get_data_list(self):
         """Event ids for this split.
@@ -193,7 +164,7 @@ class ShardEventDataset(Dataset):
         """Stable identity tuple for event ``idx``, for hash-based splitting.
 
         ``(config_id, event_id)`` when the shard carries a campaign-unique
-        ``event_id`` (JAXTPC format 2), so the split survives re-sharding.
+        ``event_id`` (dprod), so the split survives re-sharding.
         Otherwise ``(config_id, file_index, physical_event_id)`` from the
         canonical reader, matching :class:`~pimm_data.multimodal.MultiModalEventDataset`.
         The physical id comes from ``locate``, so it is the event's own id rather
@@ -207,7 +178,7 @@ class ShardEventDataset(Dataset):
         event_id = (reader.event_id_of(idx)
                     if hasattr(reader, 'event_id_of') else None)
         if event_id is not None:
-            # Campaign-unique id (JAXTPC format 2 / dprod): independent of
+            # Campaign-unique id (dprod): independent of
             # which file, or where in it, the event landed.
             return (getattr(self, '_config_id', 0), event_id)
         file_idx, event_num = reader.locate(idx)
@@ -242,13 +213,7 @@ class ShardEventDataset(Dataset):
         reader = self._canonical_reader
         file_idx, event_num = reader.locate(idx)
         fname = os.path.basename(reader.h5_files[file_idx])
-        # Multi-run (B2 runs=): qualify with the run so names — and
-        # everything keyed on them (content-addressed noise seeds, holdout
-        # hashing, cache identity) — stay unique across runs. Single-split
-        # legacy names are byte-identical to before (run_of() -> '').
-        run = reader.run_of(file_idx) if hasattr(reader, 'run_of') else ''
-        prefix = f"{run}/" if run else ""
-        return f"{prefix}{fname}_evt{event_num:03d}"
+        return f"{fname}_evt{event_num:03d}"
 
     def __del__(self):
         for _, reader in self._readers_named():

@@ -1,10 +1,9 @@
 """What produced the data a dataset reads (``dataset.provenance``).
 
 Every shard's ``config`` attributes say which program wrote it: JAXTPC's
-``step``/``sensor``/``hits`` carry ``git_repo``/``git_commit``/``git_dirty``
-and ``production_version``; ``labl`` carries ``labl_format``,
-``supera_format_version`` and pysupera's commit and input hashes under
-``provenance/...``. This collects them per modality over every shard (from
+``step_deposit``/``sensor``/``hits`` carry ``git_repo``/``git_commit``/
+``git_dirty`` and ``production_version``. This collects them per modality
+over every shard (from
 the cached shard metadata, no extra opens) and refuses a dataset whose
 modalities or shards come from different productions: their events would not
 be the same events.
@@ -16,22 +15,13 @@ from ._shard_meta import read_shard_meta
 
 log = logging.getLogger(__name__)
 
-#: attrs reported as they are; ``provenance/.../<suffix>`` keys by suffix
+#: config attrs reported
 _KEYS = ('production_version', 'format_version', 'git_repo', 'git_commit',
-         'git_dirty', 'labl_format', 'supera_format_version')
-_NESTED = {'software/pysupera/git_commit': 'pysupera_commit',
-           'software/pysupera/git_dirty': 'pysupera_dirty',
-           'files/pysupera_config.sha256': 'pysupera_config_sha256',
-           'campaign_config_sha256': 'campaign_config_sha256'}
+         'git_dirty')
 
 
 def _summary(attrs):
     out = {k: attrs[k] for k in _KEYS if k in attrs}
-    for k, v in attrs.items():
-        if k.startswith('provenance/'):
-            for suffix, name in _NESTED.items():
-                if k.endswith('/' + suffix):
-                    out[name] = v
     return {k: (v.item() if hasattr(v, 'item') else v) for k, v in out.items()}
 
 

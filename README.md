@@ -4,7 +4,7 @@ Multimodal detector dataset loaders for particle-imaging ML workflows.
 
 Reads simulation output produced by:
 
-- **JAXTPC** — Liquid Argon TPC simulation (`step` / `sensor` / `hits` / `labl` HDF5)
+- **JAXTPC** — the doraemon LArTPC production (dprod: edep-sim step, JAXTPC `step_deposit` / `sensor` / `hits`, pysupera label; `docs/DORAEMON.md`)
 - **LUCiD** — Water Cherenkov / PhotonSim simulation (`step` / `sensor` / `hits` / `labl` HDF5, `format_version >= 3`)
 - **Optical** — PMT light (goop) output as per-chunk waveforms (`OpticalDataset`; label & east/west schemas)
 
@@ -33,11 +33,16 @@ revision: the API still changes between minor versions.
 ```python
 from pimm_data import JAXTPCDataset
 
-ds = JAXTPCDataset(data_root="/path/to/jaxtpc_data", split="", modalities=("step",),
+root = "/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data"
+ds = JAXTPCDataset(root, "wire", tasks="*",
+                   modalities=("step", "hits"),
                    labels=("segment_motif", "instance_fragment"))
 sample = ds.get_data(0)          # numpy arrays, no transforms
-print(sample["step"].keys())     # coord, energy, group, segment_motif, instance_fragment, ...
+print(sample["step"].keys())     # coord, energy, track_id, group, in_window, segment_motif, ...
 ```
+
+The doraemon production (dprod: edep-sim, JAXTPC, pysupera): `docs/DORAEMON.md`,
+runnable examples in `examples/doraemon/`.
 
 ### Load a LUCiD dataset
 
@@ -71,10 +76,9 @@ from torch.utils.data import DataLoader
 from pimm_data import JAXTPCDataset, collate_fn
 
 ds = JAXTPCDataset(
-    data_root="/path/to/jaxtpc_data",
-    split="",
+    "/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data", "wire",
     modalities=("step",),
-    labels=("segment_motif",),          # read labl; per-point motif class
+    labels=("segment_motif",),          # pysupera's label; per-point motif class
     transform=[
         dict(type="Apply", on="step", transforms=[
             dict(type="GridSample", grid_size=0.5, mode="train",
@@ -97,12 +101,10 @@ batch = next(iter(loader))
 > **`get_data(idx)`** returns raw numpy arrays with no transforms.
 > **`ds[idx]`** applies the full transform pipeline and returns tensors.
 
-> **`split` parameter:** JAXTPC defaults to `split='train'`, looking in
-> `data_root/step/train/`. LUCiD defaults to `split=''`. If your files
-> sit directly in `data_root/step/` with no split subdirectory, pass
-> `split=''`.
+> **Splits.** JAXTPC splits by task: `tasks=` takes task tokens or patterns
+> (`'j000000-000004'`). LUCiD's `split=` is a subdirectory (default `''`).
 
-> **`labels=`** reads `labl`. JAXTPC: name the per-point labels wanted —
+> **`labels=`** reads the labels. JAXTPC (pysupera's label file): name the per-point labels wanted —
 > classes `segment_motif`, `segment_pid`; ids `instance_fragment`,
 > `instance_particle`, `instance_interaction` (`'all'` is these five), or a level
 > (`'pysupera'`, `'fragment'`, `'particle'`, `'interaction'`). Object properties
@@ -121,10 +123,10 @@ batch = next(iter(loader))
 | `step`   | 3D energy deposits (one row per Geant4 simulation step) | Standard HEP abbreviation. |
 | `sensor` | Aggregated detector readout (pixels, wires, or PMTs) | What the detector measures. |
 | `hits`   | Per-particle charge attribution at sensor elements | Natural detector term ("PMT hits" in WC, "track hits" in TPC). |
-| `labl`   | Label tables (JAXTPC: pysupera's; read via `labels=`) | Short for "labels." |
+| `labl`   | Label tables (LUCiD; JAXTPC reads pysupera's label file via `labels=`) | Short for "labels." |
 
-These appear as directory names (`step/`), HDF5 file tags
-(`sim_step_0000.h5`), and top-level keys (`data['step']`).
+These appear as top-level keys (`data['step']`) and, for LUCiD, directory
+names and file tags (`step/`, `wc_step_0000.h5`).
 
 ### ML column names (per-point arrays inside a modality sub-dict)
 
@@ -137,23 +139,13 @@ These appear as directory names (`step/`), HDF5 file tags
 These are **not** modalities — they are per-point label columns attached
 when labels are requested.
 
-### Foreign-key arrays
-
-| FK array | Meaning | Scope |
-|----------|---------|-------|
-| `deposit_to_group` | Step deposit → hits group ID | Per volume, in the hits file; loaded as `step.group` |
-| `group_to_track`   | Hits group → track ID | Per volume, in the hits file (supera `labl`: the same `group_to_track`) |
-
-All are suffixed `_v{N}` for multi-volume detectors (e.g. `deposit_to_group_v0`).
-
 ### The `group` part
 
-`group` appears whenever `hits` is loaded or `labels=` is set (JAXTPC only):
-one row per JAXTPC group, event-wide (`volume`; with labels also `track`,
-`fragment`).
-`step.group` and `hits.group` reference it, and `step.qs` is each deposit's
-share of its group's charge. It is the step <-> hits correspondence, with or
-without labels.
+JAXTPC always emits `group`: one row per JAXTPC group, event-wide (`volume`;
+with labels also `fragment`, a reference into `particle`). `step.group` (from
+`step_deposit`) and `hits.group` (from the hits file) reference it, and
+`step.qs` is each step's share of its group's charge. It is the step <-> hits
+correspondence, with or without labels.
 
 ---
 
@@ -165,23 +157,21 @@ Each dataset expects sharded HDF5 files organized by modality:
 data_root / [modality/] / [split/] / [modality/] / {dataset_name}_{modality}_{tag}.h5
 ```
 
-Events are `event_NNN` groups (format 1, LUCiD, optical) or `entry_NNNNNN`
-groups (JAXTPC format 2). Format-2 files carry a campaign-unique `event_id` in
-`/dprod/events` and on each entry; the joint index checks it across modalities.
-Layouts no root expresses (doraemon: modality folders inside per-task folders)
-take `files=` — a glob or list of globs per dataset — instead of
-`data_root`/`split`. `runs=` (a list of run dirs, or a glob such as `'run_*'`)
-reads several run directories as one dataset.
+Events are `event_NNN` groups (LUCiD, optical) or `entry_NNNNNN` groups
+(JAXTPC). JAXTPC files carry a campaign-unique `event_id` in `/dprod/events`
+and on each entry; the joint index checks it across modalities.
 
-**JAXTPC** (`dataset_name='sim'`):
+**JAXTPC**: a dprod campaign's `data/` directory, per readout (`docs/DORAEMON.md`):
 
 ```
 data_root/
-  step/     sim_step_0000.h5    sim_step_0001.h5    ...
-  sensor/   sim_sensor_0000.h5  ...
-  hits/     sim_hits_0000.h5    ...
-  labl/     sim_labl_0000.h5    ...
+  edepsim/<bucket>/edepsim_<job>_step.h5                       one per edep-sim job
+  jaxtpc_<ro>/<bucket>/jaxtpc_<ro>_<task>/{step_deposit,hits,sensor}/*.h5
+  supera_<ro>/<bucket>/supera_<ro>_<task>/supera_<ro>_<task>.h5
 ```
+
+A task's files pair by the task token; each event's steps are found by its
+`event_id` in the step files of the task's jobs.
 
 **LUCiD** (`dataset_name='wc'`):
 
@@ -211,7 +201,7 @@ Readers are index-synchronized by a **joint cross-modality index**
 physics `(file, event_num)` in every loaded modality. The index is the
 *intersection* of each modality's present events per shard, so an event missing
 from one modality (a production gap, a corrupt/dangling shard, or filtered out
-by `min_deposits`/`min_segments`) is dropped from **all** loaded modalities to
+by `min_segments`) is dropped from **all** loaded modalities to
 keep them aligned — never silently misaligned. Shards pair by identity — the
 run and the trailing filename tag (`sim_step_0054.h5` ↔ `sim_hits_0054.h5`) —
 not by glob position.
@@ -255,27 +245,27 @@ data = ds.get_data(idx)
 #     'sensor':  {...},    # when 'sensor' in modalities
 #     'hits':    {...},    # when 'hits' in modalities
 #     'labl':    {...},    # LUCiD, when 'labl' in modalities
-#     'group':   {...},    # JAXTPC, when 'hits' is loaded or labels= is set
-#     'track', 'particle', 'interaction': {...},   # JAXTPC, labels= only
+#     'group':   {...},    # JAXTPC
+#     'particle', 'interaction': {...},   # JAXTPC, labels= / keypoints= only
 # }
 ```
 
 ### JAXTPC sub-dicts
 
-JAXTPC supports two readout types (auto-detected from HDF5):
-**wire** (U/V/Y planes, coord is `(M, 2)`) and **pixel** (coord is `(M, 3)`).
+JAXTPC reads one readout, `readout='wire'` (U/V/Y planes, coord `(M, 2)`)
+or `'pixel'` (coord `(M, 3)`).
 
 ```python
-data['step'] = {
-    'coord':     (N, 3) float32,
-    'energy':    (N, 1) float32,
-    'volume_id': (N, 1) int32,
+data['step'] = {                  # every Geant4 step (edep-sim)
+    'coord':     (N, 3) float32,  # mm
+    'energy':    (N, 1) float32,  # MeV
+    'track_id':  (N, 1) int32,    # Geant4 track
+    'volume_id': (N, 1) int32,    # -1: in no volume
+    'group':     (N,) int32,      # ref -> group (-1: no group)
+    'in_window': (N, 1) int32,    # reaches a plane inside the readout window
+    'qs':        (N, 1) float32,  # share of its group's charge
     # include_physics=True (default):
-    'dx': (N, 1), 'theta': (N, 1), 'phi': (N, 1),
-    'charge': (N, 1), 'photons': (N, 1), 't0_us': (N, 1),
-    # hits loaded or labels= set:
-    'group':    (N,) int32,     # ref -> group (-1: no group)
-    'qs':       (N, 1) float32, # share of its group's charge
+    'dx', 'theta', 'phi', 'p', 't0_us', 'charge', 'photons': (N, 1) each,
     # labels= only, the names asked for: (N, 1) each, except vertex (N, 3)
     'segment_motif': ..., 'instance_particle': ..., 'vertex': ..., ...
     '_roles': {...},           # non-default roles: group -> ('ref','group'),
@@ -306,11 +296,10 @@ data['hits'] = {
     # labels= only, as for step
 }
 
-data['group'] = {             # hits loaded or labels= set
-    'volume': (G,) int32,        # + 'track', 'fragment' (refs) with labels=
+data['group'] = {
+    'volume': (G,) int32,        # + 'fragment' (ref -> particle) with labels=
 }
-# labels= only (pysupera's tables; columns in docs/LABELS.md):
-data['track']       = {'id', 'fragment', ...}           # (T,)
+# labels= / keypoints= only (pysupera's tables; docs/LABELS.md):
 data['particle']    = {'pdg', 'parent', 'ancestor', 'fragment', 'instance',
                        'interaction', '*_sem_type', 'mass', 'start_pos', ...,
                        # derived at load:
@@ -320,7 +309,7 @@ data['interaction'] = {'x', 'y', 'z', 'time', 'vertex' (I, 3), ...}   # (I,)
 ```
 
 Row references between tables are `('ref', table)` roles (`particle.parent`,
-`group.track`, …): collate shifts them so they stay valid across a batch.
+`group.fragment`, …): collate shifts them so they stay valid across a batch.
 
 ### LUCiD sub-dicts
 
@@ -672,22 +661,21 @@ batch['step_offset']         # tensor([N0, N0+N1, ...])  (B,), no leading 0
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `data_root` | str | *(required)* | Root directory with modality subdirectories |
-| `split` | str | `'train'` | Split subdirectory. Pass `''` for flat layouts. |
-| `runs` | list/str/None | `None` | Run directories (list, or a glob such as `'run_*'`) read as one dataset |
-| `files` | dict/None | `None` | `{modality: glob or [globs]}` for every loaded modality (and `labl` with `labels=`), replacing the `data_root`/`split` search |
+| `data_root` | str | *(required)* | A dprod campaign's `data/` directory |
+| `readout` | str | `'wire'` | `'wire'` or `'pixel'` |
+| `tasks` | str/list | `'*'` | Task tokens or patterns (`'j000000-000004'`): the split unit |
+| `bucket` | str | `'*'` | Job-bucket pattern (`'j000000'`) |
 | `modalities` | tuple | `('step',)` | Subset of `'step'`, `'sensor'`, `'hits'` |
-| `dataset_name` | str | `'sim'` | File prefix (matches `sim_step_*.h5`) |
 | `allow_partial` | bool | `False` | Warn instead of raising on missing/partial data (see Data layout) |
 | `volume` | int/None | `None` | Single-volume filter. `None` = all volumes. |
-| `labels` | tuple/str/None | `None` | Read `labl`; the per-point labels to write (PILArNet names, or `'all'`) |
+| `labels` | tuple/str/None | `None` | The per-point labels to write (PILArNet names, a level, or `'all'`) |
+| `keypoints` | tuple/str/None | `None` | pysupera's keypoints in 3D (`'all'`, `'particle'`, `'fragment'`, kinds) |
 | `le_is_stuff` | bool | `True` | Low-energy scatters keep their class, get no fragment/particle instance |
 | `momentum` | str | `'start'` | `momentum` key: `|p|` at creation or first visible step (`'first'`) |
-| `min_deposits` | int | `0` | Drop events with fewer deposits |
-| `include_physics` | bool | `True` | Load dx, theta, phi, charge, photons, t0_us |
+| `in_window_only` | bool | `False` | Keep only the steps that reach a plane inside the readout window |
+| `include_physics` | bool | `True` | Load dx, theta, phi, p, t0_us, charge, photons |
 | `transform` | list/None | `None` | List of transform dicts (NOT a Compose object) |
 | `max_len` | int | `-1` | Cap on event count (`-1` = no cap) |
-| `cache` | bool | `False` | Shared-memory caching (requires `SharedArray`) |
 
 ### LUCiDDataset
 
@@ -755,7 +743,7 @@ classes (shower/track/michel/delta/led).
 
 ```python
 from pimm_data import build_dataset
-ds = build_dataset(dict(type='JAXTPCDataset', data_root='...', modalities=('step',)))
+ds = build_dataset(dict(type='JAXTPCDataset', data_root='...', readout='wire', modalities=('step',)))
 ```
 
 ---
@@ -775,18 +763,18 @@ src/pimm_data/
     _shard_meta.py     per-shard index metadata (present events, event_id), cached
     _provenance.py     what wrote each modality; one production per dataset
     _holdout.py        hash-based split assignment
-    _resolve.py        JAXTPC label resolution (labl tables -> per-point labels)
-    supera_labl.py     write a JAXTPC labl file from pysupera output (CLI)
+    _resolve.py        JAXTPC label resolution (label tables -> per-point labels)
+    _keypoints.py      pysupera's keypoints in 3D
     _roles.py          per-part roles + role-driven batching primitives
     transform.py       Compose, TRANSFORMS, Collect, Apply, MultiCrop, ...
     detector_transforms.py  Apply, MultiCrop, AggregateSensorHits,
-                            SetupGraph/BuildNexus/Align, PDGToSemantic, RemapSegment
+                            SetupGraph/BuildNexus/Align, RemapSegment
     batch_ops.py       to_batched_coords, split_event (boundary helpers)
     collate.py         collate_fn, inseg_collate_fn, mix_pairs
     loader.py          EventLoader (DataLoader + the tail after Collect)
     builder.py         DATASETS, build_dataset
     geometry.py        plane registry for Densify (data/*.json)
-    testing.py         synthetic fixtures (make_jaxtpc_sample, make_lucid_sample, ...)
+    testing.py         synthetic fixtures (make_production_sample, make_lucid_sample, ...)
     utils/pdg.py       pdg_to_semantic(pdg, scheme)
 configs/               campaign data-loader recipes (see docs/CAMPAIGN.md)
 ```
@@ -801,19 +789,17 @@ pytest -k labl                      # filter by name
 
 ### Real datasets
 
-Tests default to synthetic v3 fixtures generated by
-`pimm_data.testing`. To run the same tests against real data,
-point the matching `*_DATA_ROOT` env var at the dataset root:
+Tests default to synthetic fixtures generated by `pimm_data.testing`
+(`make_production_sample` writes a small dprod campaign). To run the same
+tests against real data, point the matching `*_DATA_ROOT` env var at it:
 
 ```bash
 LUCID_DATA_ROOT=/sdf/data/neutrino/cjesus/DORAEMON/OLD/SK_like/config_000001 pytest
-JAXTPC_DATA_ROOT=/path/to/jaxtpc                                              pytest
-JAXTPC_PIXEL_DATA_ROOT=/path/to/jaxtpc_pixel pytest tests/test_jaxtpc_pixel.py
+JAXTPC_DATA_ROOT=<campaign>/data          pytest     # wire
+JAXTPC_PIXEL_DATA_ROOT=<campaign>/data    pytest tests/test_jaxtpc_pixel.py
 ```
 
-The conftest validates that the override directory has the v3 layout
-(`step/`, `sensor/`, `hits/`, `labl/` subdirs); incomplete overrides
-skip with a descriptive reason.
+An override without the expected layout skips with a reason.
 
 Tests that only make sense on real production data carry
 `@pytest.mark.real_data_only` — they auto-skip when no `*_DATA_ROOT` is set.

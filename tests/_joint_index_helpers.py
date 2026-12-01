@@ -1,24 +1,18 @@
-"""Shared assertions for the JAXTPC + LUCiD joint-index (Phase A) tests.
-
-Both detectors have the same desync shape — one global ``idx`` fanned out to
-each modality reader's own present-event index — and the same fix (intersect
-present events across modalities, inject one shared index). The alignment check
-is identical, so it lives here once instead of in each test file.
-"""
+"""Shared assertions for the LUCiD joint-index tests: one global ``idx``
+must resolve to the same event in every modality reader."""
 
 
 def readers(ds):
     """The dataset's non-None modality readers (order-independent for the
     alignment check, which compares every reader to the first)."""
-    return [r for r in (ds.step_reader, ds.sensor_reader,
-                        ds.hits_reader, ds.labl_reader) if r is not None]
+    return [r for _, r in ds._readers_named()]
 
 
 def event_key_per_idx(ds):
     """Per global idx, the set of event_keys the modalities resolve to.
 
-    ``_locate_event`` returns ``(f, event_key)`` or ``(f, event_key, n_volumes)``
-    — ``event_key`` is element 1 in both. Alignment ⇒ every set has size 1.
+    ``_locate_event`` returns ``(f, event_key)``. Alignment ⇒ every set has
+    size 1.
     """
     rs = readers(ds)
     for r in rs:

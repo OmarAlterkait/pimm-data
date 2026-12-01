@@ -17,7 +17,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from pimm_data import build_dataset, collate_fn, _roles
-from pimm_data.testing import (make_jaxtpc_sample, make_lucid_sample,
+from pimm_data.testing import (make_production_sample, make_lucid_sample,
                                make_optical_sample)
 
 _CFG = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'configs')
@@ -26,7 +26,9 @@ torch.manual_seed(0)
 
 def load_batch(rel, fixture, n=2, **override):
     spec = dict(copy.deepcopy(runpy.run_path(os.path.join(_CFG, rel))['data']['train']))
-    spec.update(dict(data_root=fixture, split=''))
+    spec['data_root'] = fixture
+    if 'split' in spec:                       # the fixture has no split directory
+        spec['split'] = ''
     spec.update(override)
     ds = build_dataset(spec)
     return collate_fn([ds[i] for i in range(min(n, len(ds)))])
@@ -130,7 +132,7 @@ def run_optical(tag, rel, fixture, **ov):
 
 def main():
     tmp = tempfile.mkdtemp()
-    jr = make_jaxtpc_sample(os.path.join(tmp, 'jaxtpc'), dataset_name='sim', n_events=3)
+    jr = make_production_sample(os.path.join(tmp, 'doraemon'), 'wire', n_events=3)
     lr = make_lucid_sample(os.path.join(tmp, 'lucid'), dataset_name='wc',
                            n_events=3, n_sensors=64, n_hits=200)
     optr = make_optical_sample(os.path.join(tmp, 'opt'), dataset_name='optical',
@@ -140,13 +142,15 @@ def main():
 
     hr("Segmentation (per-point classifier)")
     run_seg("JAXTPC semseg", 'jaxtpc/semseg_5cls.py', jr, 'step',
-            seg_key='segment_motif', min_deposits=0)
+            seg_key='segment_motif', readout='wire', tasks='*')
     run_seg("LUCiD seg_step", 'lucid/seg_step.py', lr, 'step')
     run_seg("LUCiD perpmt_seg_hits", 'lucid/perpmt_seg_hits.py', lr, 'hits')
 
     hr("Self-supervised (multi-crop encoder)")
-    run_ssl("JAXTPC ssl_step", 'jaxtpc/ssl_step.py', jr, min_deposits=0)
-    run_ssl("JAXTPC ssl_sensor", 'jaxtpc/ssl_sensor.py', jr)
+    run_ssl("JAXTPC ssl_step", 'jaxtpc/ssl_step.py', jr, readout='wire',
+            tasks='*')
+    run_ssl("JAXTPC ssl_sensor", 'jaxtpc/ssl_sensor.py', jr, readout='wire',
+            tasks='*')
     run_ssl("LUCiD ssl_sensor", 'lucid/ssl_sensor.py', lr)
     run_ssl("LUCiD ssl_hits", 'lucid/ssl_hits.py', lr)
     run_ssl("LUCiD ssl_step", 'lucid/ssl_step.py', lr)

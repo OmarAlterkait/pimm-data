@@ -19,7 +19,8 @@ _STEP = dict(type='Collect', part='step', keys=('coord',),
 
 
 def _ds(root, transform, modalities=('sensor',), **kw):
-    return JAXTPCDataset(data_root=root, split='', dataset_name='sim',
+    kw.setdefault('max_len', 4)      # a real task is 1,000 events
+    return JAXTPCDataset(data_root=root, readout='wire',
                          modalities=modalities, wire_lengths_per_plane=_WL,
                          transform=transform, **kw)
 
@@ -88,8 +89,8 @@ def test_mix3d_is_a_tail_entry(jaxtpc_data_root):
     """Mix3D after Collect halves the events of each batch; the same
     pipeline without it (validation) does not."""
     train = _ds(jaxtpc_data_root, [_STEP, dict(type='Mix3D', prob=1.0)],
-                modalities=('step',))
-    val = _ds(jaxtpc_data_root, [_STEP], modalities=('step',))
+                modalities=('step',), max_len=2)
+    val = _ds(jaxtpc_data_root, [_STEP], modalities=('step',), max_len=2)
     assert len(val) == 2
     (t,), (v,) = (list(EventLoader(d, batch_size=2)) for d in (train, val))
     assert len(v['offset']) == 2 and len(t['offset']) == 1

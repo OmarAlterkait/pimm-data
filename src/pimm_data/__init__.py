@@ -22,13 +22,13 @@ from .transform import Compose, TRANSFORMS, split_pipeline
 from .collate import collate_fn, inseg_collate_fn
 
 # Dataset classes (register themselves)
-from .jaxtpc import JAXTPCDataset, production_files
+from .jaxtpc import JAXTPCDataset, campaign_tasks, production_files
 from .lucid import LUCiDDataset
 from .optical import OpticalDataset
 from .pilarnet import PILArNetH5Dataset
 from .multimodal import MultiModalEventDataset
 
-# Detector-specific transforms (register PDGToSemantic)
+# Detector-specific transforms (Apply, MultiCrop, RemapSegment, ...)
 from . import detector_transforms  # noqa: F401
 
 # Torch-free public surface: HDF5 readers + the joint cross-modality index
@@ -38,7 +38,8 @@ from . import detector_transforms  # noqa: F401
 # is still a required *install* dep — see ADR §5 — this exposes the framework-
 # neutral reader code, not a torch-free import path.)
 from .readers import (
-    JAXTPCStepReader, JAXTPCSensorReader, JAXTPCHitsReader, JAXTPCLablReader,
+    EdepSimStepReader, JAXTPCStepDepositReader, JAXTPCSensorReader,
+    JAXTPCHitsReader, JAXTPCLabelReader,
     LUCiDStepReader, LUCiDSensorReader, LUCiDHitsReader, LUCiDLablReader,
     OpticalSensorReader, OpticalEastWestReader,
 )
@@ -79,15 +80,17 @@ __all__ = [
     "inseg_collate_fn",
     "JAXTPCDataset",
     "production_files",
+    "campaign_tasks",
     "LUCiDDataset",
     "OpticalDataset",
     "PILArNetH5Dataset",
     "MultiModalEventDataset",
     # readers + joint index (torch-free public surface)
-    "JAXTPCStepReader",
+    "EdepSimStepReader",
+    "JAXTPCStepDepositReader",
     "JAXTPCSensorReader",
     "JAXTPCHitsReader",
-    "JAXTPCLablReader",
+    "JAXTPCLabelReader",
     "LUCiDStepReader",
     "LUCiDSensorReader",
     "LUCiDHitsReader",

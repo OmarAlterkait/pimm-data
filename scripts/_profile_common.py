@@ -1,25 +1,28 @@
 """Shared dataset-spec helpers for the loader profiling scripts.
 
-Lets ``benchmark_loader.py``, ``profile_loader.py`` and
-``profile_scaling.py`` target either the LUCiD (``wc_*``) or JAXTPC
-(``sim_*``) v3 datasets through a single ``--dataset {lucid,jaxtpc}``
-flag, so the three scripts share one code path per dataset instead of
-hard-coding LUCiD.
+Lets ``benchmark_loader.py`` and ``profile_loader.py`` target either the
+LUCiD (``wc_*``) v3 dataset or the doraemon LArTPC production (a dprod
+campaign's ``data/`` directory) through a single ``--dataset
+{lucid,jaxtpc}`` flag, so the scripts share one code path per dataset
+instead of hard-coding LUCiD.
 
 What differs between the two datasets:
 
-* **file prefix / dataset_name** — ``wc`` vs ``sim``.
 * **layout** — LUCiD shards are flat under each modality dir
-  (``step/wc_step_*.h5``); JAXTPC nests one level deeper by run
-  (``step/run_00266285XX/sim_step_*.h5``), so a run maps to ``split``.
-* **modalities** — LUCiD has ``labl``; the doraemon JAXTPC sample does
-  not, so JAXTPC defaults to ``(step, sensor, hits)``.
+  (``step/wc_step_*.h5``, ``split`` a subdir). The doraemon campaign keeps
+  one file per task and modality (``jaxtpc_<ro>/<bucket>/jaxtpc_<ro>_<task>/
+  {sensor,hits,step_deposit}/``) and one edep-sim step file per job; there
+  ``split`` is the task pattern (``j000000-000004``) and the readout comes
+  from ``DORAEMON_READOUT`` (default ``wire``).
+* **modalities** — LUCiD has ``labl``; JAXTPC defaults to
+  ``(step, sensor, hits)``.
 * **stream schema** — the minimal "tensorize one stream" transform pulls
   different keys (LUCiD ``hits`` carries a bare ``time``; JAXTPC folds
   time into the 2-D wire ``coord`` and adds ``group``).
 * **raw per-event read** — LUCiD events are flat column datasets; JAXTPC
-  events are nested ``volume_N[/plane]`` groups, so the raw-I/O baseline
-  reads every dataset under the event group instead of a fixed list.
+  entries are nested ``volume_N[/plane]`` groups, so the raw-I/O baseline
+  reads every dataset under the entry instead of a fixed list, and finds an
+  event's steps in the step file of its edep-sim job by ``event_id``.
 
 The raw-read workers are module-level (not closures) so
 ``multiprocessing.Pool`` can pickle them under the ``fork`` start method.
@@ -38,10 +41,11 @@ except ImportError:
 
 # --- default dataset locations -------------------------------------------
 LUCID_DEFAULT_ROOT = '/sdf/data/neutrino/cjesus/DORAEMON/OLD/SK_like/config_000013'
-# Was a hardcoded path under one developer's home that no longer exists.
 JAXTPC_DEFAULT_ROOT = os.environ.get(
-    'JAXTPC_DATA_ROOT', '/sdf/data/neutrino/doraemon')
-JAXTPC_DEFAULT_SPLIT = 'run_0026628550'   # one complete run: 100 shards, 20k events
+    'DORAEMON_ROOT',
+    '/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data')
+JAXTPC_DEFAULT_SPLIT = 'j000000-000004'   # one task: 5 edep-sim jobs, 1,000 events
+JAXTPC_READOUT = os.environ.get('DORAEMON_READOUT', 'wire')
 
 DATASETS = ('lucid', 'jaxtpc')
 
@@ -51,7 +55,7 @@ def default_root(dataset):
 
 
 def default_split(dataset):
-    """Subdirectory under each modality dir. JAXTPC keys this by run."""
+    """LUCiD: subdirectory under each modality dir. JAXTPC: task pattern."""
     return JAXTPC_DEFAULT_SPLIT if dataset == 'jaxtpc' else ''
 
 
@@ -62,7 +66,7 @@ def default_modalities(dataset):
 
 
 def file_prefix(dataset):
-    return 'sim' if dataset == 'jaxtpc' else 'wc'
+    return 'wc'
 
 
 def default_transform(dataset):
@@ -74,11 +78,12 @@ def default_transform(dataset):
     heaviest stream (``hits``) so the numbers are comparable.
     """
     if dataset == 'jaxtpc':
-        # JAXTPC wire hits: coord is (wire, time); time is not a separate
-        # key, and each entry carries its group (a reference into 'group').
-        return [dict(type='Collect', part='hits',
-                     keys=['coord', 'energy', 'group'],
-                     feat_keys=['energy'])]
+        # JAXTPC hits: coord is (wire, time) or (py, pz, time); time is not
+        # a separate key. Its group ref needs the group part, so Collect both.
+        return [dict(type='Collect', parts={
+            'hits': dict(keys=['coord', 'energy', 'group'], feat_keys=['energy']),
+            'group': dict(keys=['volume'], offset_keys_dict=dict(offset='volume')),
+        })]
     return [dict(type='Collect', part='hits',
                  keys=['coord', 'energy', 'time'],
                  feat_keys=['energy', 'time'])]
@@ -130,7 +135,7 @@ def build_dataset(dataset, data_root, split=None, modalities=None,
     if dataset == 'jaxtpc':
         from pimm_data import JAXTPCDataset
         return JAXTPCDataset(
-            data_root=data_root, split=split, dataset_name='sim',
+            data_root, JAXTPC_READOUT, tasks=split,
             modalities=tuple(modalities), transform=transform)
     from pimm_data import LUCiDDataset
     return LUCiDDataset(
@@ -147,6 +152,11 @@ def modality_files(dataset, data_root, modality, split=None):
     """
     if split is None:
         split = default_split(dataset)
+    if dataset == 'jaxtpc':
+        from pimm_data import production_files
+        pats = production_files(data_root, JAXTPC_READOUT, tasks=split)[modality]
+        pats = [pats] if isinstance(pats, str) else pats
+        return sorted({f for pat in pats for f in glob.glob(pat)})
     prefix = file_prefix(dataset)
     bases = []
     if split:
@@ -201,23 +211,31 @@ def read_event_step(dataset, f, event_key):
 
 def n_events_in(path):
     with h5py.File(path, 'r', libver='latest', swmr=True) as f:
+        if 'dprod' in f:                 # doraemon: one row per entry
+            return len(f['dprod/events/event_id'])
         return int(f['config'].attrs['n_events'])
+
+
+def _event_key(f, i):
+    """Event group name of the i-th event: ``entry_NNNNNN`` (doraemon) or
+    ``event_NNN`` (LUCiD)."""
+    return f'entry_{i:06d}' if 'dprod' in f else f'event_{i:03d}'
 
 
 def per_event_step_read(args):
     """Picklable Pool/Thread worker: read ``n`` step events from one shard.
 
     ``args = (dataset, file_path, start, n)``. Returns
-    ``(elapsed_s, n_events, bytes_read)``. Used by profile_scaling.py.
+    ``(elapsed_s, n_events, bytes_read)``.
     """
     import time
     dataset, file_path, start, n = args
     bytes_read = 0
+    n_in_file = n_events_in(file_path)
     with h5py.File(file_path, 'r', libver='latest', swmr=True) as f:
-        n_in_file = int(f['config'].attrs['n_events'])
         t0 = time.perf_counter()
         for i in range(n):
-            ek = f'event_{(start + i) % n_in_file:03d}'
+            ek = _event_key(f, (start + i) % n_in_file)
             bytes_read += read_event_step(dataset, f, ek)
         elapsed = time.perf_counter() - t0
     return elapsed, n, bytes_read
@@ -227,9 +245,10 @@ def per_event_step_read(args):
 def build_readers(dataset, data_root, split=None, modalities=None):
     """Build + open one reader per modality. Returns list of (name, reader).
 
-    Readers share the (data_root, split, dataset_name) signature across
-    both datasets, so construction differs only in the class and the
-    per-modality root.
+    LUCiD readers take (data_root, split, dataset_name); the doraemon ones
+    take their files (:func:`pimm_data.production_files`). A doraemon step is
+    found by ``event_id``, so its reader is timed through the task's
+    ``step_deposit`` index (:class:`_StepByIndex`).
     """
     if split is None:
         split = default_split(dataset)
@@ -238,11 +257,7 @@ def build_readers(dataset, data_root, split=None, modalities=None):
     name = file_prefix(dataset)
 
     if dataset == 'jaxtpc':
-        from pimm_data.readers.jaxtpc_step import JAXTPCStepReader
-        from pimm_data.readers.jaxtpc_sensor import JAXTPCSensorReader
-        from pimm_data.readers.jaxtpc_hits import JAXTPCHitsReader
-        classes = {'step': JAXTPCStepReader, 'sensor': JAXTPCSensorReader,
-                   'hits': JAXTPCHitsReader}
+        return _build_doraemon_readers(data_root, split, modalities)
     else:
         from pimm_data.readers.lucid_step import LUCiDStepReader
         from pimm_data.readers.lucid_sensor import LUCiDSensorReader
@@ -257,6 +272,47 @@ def build_readers(dataset, data_root, split=None, modalities=None):
             continue
         r = classes[m](data_root=os.path.join(data_root, m), split=split,
                        dataset_name=name)
+        r.h5py_worker_init()
+        readers.append((m, r))
+    return readers
+
+
+class _StepByIndex:
+    """A doraemon step reader addressed by the task's event index: the
+    ``step_deposit`` entry names the edep-sim job and entry of its steps."""
+
+    def __init__(self, step, step_deposit):
+        self.step, self.index = step, step_deposit
+
+    def __len__(self):
+        return len(self.index)
+
+    def read_event(self, idx):
+        fi, num = self.index.locate(idx)
+        m = self.index._shard_meta(fi)
+        return self.step.read(m['job_ids'][num], m['job_events'][num],
+                              m['event_ids'][num])
+
+    def h5py_worker_init(self):
+        self.index.h5py_worker_init()
+
+
+def _build_doraemon_readers(data_root, tasks, modalities):
+    from pimm_data import production_files
+    from pimm_data.readers import (EdepSimStepReader, JAXTPCStepDepositReader,
+                                   JAXTPCSensorReader, JAXTPCHitsReader)
+    files = production_files(data_root, JAXTPC_READOUT, tasks=tasks)
+    readers = []
+    for m in modalities:
+        if m == 'step':
+            r = _StepByIndex(EdepSimStepReader(files['step']),
+                             JAXTPCStepDepositReader(files['step_deposit']))
+        elif m == 'sensor':
+            r = JAXTPCSensorReader(files['sensor'], JAXTPC_READOUT)
+        elif m == 'hits':
+            r = JAXTPCHitsReader(files['hits'], JAXTPC_READOUT)
+        else:
+            continue
         r.h5py_worker_init()
         readers.append((m, r))
     return readers
@@ -323,6 +379,8 @@ def raw_reader(dataset, data_root, split=None, modalities=None):
         split = default_split(dataset)
     if modalities is None:
         modalities = default_modalities(dataset)
+    if dataset == 'jaxtpc':
+        return _doraemon_raw_reader(data_root, split, modalities)
     # step is the canonical index source; fall back to the first modality.
     index_mod = 'step' if 'step' in modalities else modalities[0]
 
@@ -351,5 +409,47 @@ def raw_reader(dataset, data_root, split=None, modalities=None):
         for hs in handles.values():
             for fh in hs:
                 fh.close()
+
+    return read, close, int(cumlens[-1])
+
+
+def _doraemon_raw_reader(data_root, tasks, modalities):
+    """Raw h5py over a doraemon task set: the task files index the events
+    (``entry_NNNNNN``, one per event, in the same order in every task
+    file); an event's steps are the entry of its ``event_id`` in the step
+    file of its edep-sim job."""
+    task_mods = [m for m in ('step_deposit', 'sensor', 'hits')
+                 if m in modalities or (m == 'step_deposit' and 'step' in modalities)]
+    files = {m: modality_files('jaxtpc', data_root, m, split=tasks)
+             for m in task_mods}
+    index_mod = task_mods[0]
+    assert files[index_mod], f'no {index_mod} files under {data_root} ({tasks!r})'
+    counts = [n_events_in(p) for p in files[index_mod]]
+    cumlens = np.cumsum(counts)
+    handles = {m: [h5py.File(p, 'r', libver='latest', swmr=True)
+                   for p in files[m]] for m in task_mods}
+    step_at = {}
+    step_handles = []
+    if 'step' in modalities:
+        for p in modality_files('jaxtpc', data_root, 'step', split=tasks):
+            fh = h5py.File(p, 'r', libver='latest', swmr=True)
+            step_handles.append(fh)
+            for k, e in enumerate(fh['dprod/events/event_id'][()]):
+                step_at[int(e)] = (fh, f'entry_{k:06d}')
+
+    def read(idx):
+        fi = int(np.searchsorted(cumlens, idx, side='right'))
+        local = idx - (int(cumlens[fi - 1]) if fi > 0 else 0)
+        ek = f'entry_{local:06d}'
+        for m in task_mods:
+            _read_event_group_all(handles[m][fi][ek])
+        if step_at:
+            eid = int(handles[index_mod][fi]['dprod/events/event_id'][local])
+            fh, sk = step_at[eid]
+            _read_event_group_all(fh[sk])
+
+    def close():
+        for fh in [h for hs in handles.values() for h in hs] + step_handles:
+            fh.close()
 
     return read, close, int(cumlens[-1])

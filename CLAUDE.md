@@ -10,9 +10,9 @@ pytest                                    # full suite (uses synthetic fixtures)
 pytest tests/test_jaxtpc.py::test_name    # single test
 
 # Run against real production datasets instead of synthetic fixtures:
-JAXTPC_DATA_ROOT=/path/to/jaxtpc pytest
+JAXTPC_DATA_ROOT=<campaign>/data pytest     # a dprod campaign's data/ (wire)
 LUCID_DATA_ROOT=/path/to/wc    pytest
-JAXTPC_PIXEL_DATA_ROOT=/path/to/pixel pytest tests/test_jaxtpc_pixel.py
+JAXTPC_PIXEL_DATA_ROOT=<campaign>/data pytest tests/test_jaxtpc_pixel.py
 ```
 
 There is no linter/formatter configured and no build step beyond `pip install -e .`.
@@ -29,8 +29,8 @@ returns nested numpy dicts that transforms reshape into model-ready tensors.
 readers/ (HDF5 → flat dict)  →  jaxtpc.py / lucid.py (flat → nested)  →  transform.py (nested → model batch)
 ```
 
-1. **Readers** (`readers/{jaxtpc,lucid}_{step,sensor,hits,labl}.py`) — one
-   per `(detector, modality)` pair. Each opens a glob of shard files,
+1. **Readers** (`readers/`: `edepsim_step`, `jaxtpc_{step_deposit,sensor,hits,label}`,
+   `lucid_{step,sensor,hits,labl}`, `optical_sensor`) — one per file kind. Each opens a glob of shard files,
    builds an event index, and exposes `read_event(idx) → flat dict`. They
    subclass `ShardReaderBase` (`readers/_base.py`), which owns the shard
    index, `locate()`, and fork-safe lazy opening (it re-opens on a pid
@@ -133,12 +133,16 @@ a working verifier.
 | `hits`   | Per-particle decomposition of `sensor` (instance-resolved) |
 | `labl`   | Dimension tables (PDG, interaction, ancestry) |
 
-JAXTPC: modalities are `step`/`sensor`/`hits`. Whenever hits is loaded or
-`labels=` is set there is a `group` part (event-wide JAXTPC groups),
-referenced by `step.group` / `hits.group` (`('ref','group')`) plus `step.qs` —
-the step <-> hits correspondence, labels or not. `labels=` reads the `labl`
-file (pysupera's labels, written by `supera_labl.py`) into `track`,
-`particle`, `interaction` parts and writes the named per-point labels asked
+JAXTPC reads one format: the doraemon production as dprod writes it
+(docs/DORAEMON.md) — `JAXTPCDataset(campaign_data_root, readout, tasks=...)`.
+`step` is edep-sim's every Geant4 step (found by `event_id` in the step file of
+its job; a task merges several jobs), joined to the readout's `step_deposit`
+(volume, group, charge, in_window); `hits` and `sensor` are per task. There is
+a `group` part whenever step, hits or labels are loaded (event-wide JAXTPC groups), referenced by `step.group` /
+`hits.group` (`('ref','group')`) plus `step.qs` — the step <-> hits
+correspondence, labels or not. `labels=` / `keypoints=` read pysupera's label
+file (`JAXTPCLabelReader`) into `particle`, `interaction` parts
+(`group.fragment` -> `particle`) and writes the named per-point labels asked
 for on step/hits (PILArNet names: `segment_motif|pid|pdg`,
 `instance_fragment|particle|interaction`, `is_primary`, `momentum`,
 `vertex`, or `'all'`); `Collect` picks the target. Low-energy scatters are
@@ -152,19 +156,19 @@ The joint index (`_joint_index.py`) pairs shards across modalities by
 partial data: a shard absent from a modality, a shard that does not open, an
 event present in some modalities and not others, or tags that do not
 identify shards. `allow_partial=True` (a corpus mid-build) warns and aligns
-on the intersection instead. Event filters (`min_deposits`/`min_segments`)
+on the intersection instead. Event filters (LUCiD `min_segments`)
 are not gaps: presence is compared before filtering (`reader.present`).
 Different `event_id`s for one event always raise. `dataset.provenance`
 (`_provenance.py`) reports what wrote each modality (JAXTPC git commit,
-`labl_format`, pysupera commit and input hashes); data from more than one
-`production_version` raises. The labl reader reads only `supera-labl/1`.
+pysupera commit and input hashes); data from more than one
+`production_version` raises. JAXTPC's edep-sim step reader sits outside the
+shard pairing (`outside_joint_index`): it is looked up by `event_id`.
 
 ### Detector-specific quirks
 
-- **JAXTPC auto-detects readout type** (`wire` vs `pixel`) from the
-  sensor/hits HDF5. Coord dimensionality and the per-volume plane filter
-  (`volume=N`) depend on it — see `jaxtpc.py:_coord_keys` and the post-
-  detection plane-filter block in `__init__`.
+- **JAXTPC readout** is given (`readout='wire'|'pixel'`) and checked against
+  the files' `readout_type`. Coord dimensionality and the per-volume plane
+  filter (`volume=N`) depend on it.
 - **`labels`** (JAXTPC) names per-point labels; there is no bare
   `segment`/`instance`. A transform that reads the bare key (`RemapSegment`
   takes `key=`) gets it from `Copy(keys_dict=...)`.
@@ -195,14 +199,17 @@ Different `event_id`s for one event always raise. `dataset.provenance`
 
 `tests/conftest.py` provides session-scoped fixtures
 (`jaxtpc_data_root`, `lucid_data_root`, `jaxtpc_pixel_data_root`) that
-build synthetic format-2 datasets via `pimm_data.testing` unless the matching
-`*_DATA_ROOT` env var points at real shards. Tests that only make sense
+build synthetic data via `pimm_data.testing` (JAXTPC: a small dprod campaign,
+`make_production_sample`) unless the matching `*_DATA_ROOT` env var points at
+real data. Tests that only make sense
 on production data should use `@pytest.mark.real_data_only` — they
 auto-skip when both env vars are unset (collection-time skip, see
 `pytest_collection_modifyitems`).
 
-`pimm_data.testing` regenerates a minimal but cross-modality-consistent
-format-2 fixture from pure numpy + h5py. Cross-modality invariants (e.g.
-`hits.deposit_to_group` indexes `hits.group_to_track`; JAXTPC `labl` is made by
-running `supera_labl.write_labl` on a synthetic pysupera file)
-are encoded there; preserve them when changing reader behaviour.
+`pimm_data.testing.make_production_sample` writes a minimal but
+cross-modality-consistent campaign from pure numpy + h5py (each group a run of
+steps in `step_deposit`; a group's steps carry its fragment's `track_id`;
+hits name the same 1-based groups; a fragment's first point is one of its
+steps; tasks over several edep-sim jobs). Preserve these invariants when
+changing reader behaviour; `tests/test_doraemon.py` checks the loader against
+the raw files.

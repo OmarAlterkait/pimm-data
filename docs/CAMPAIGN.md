@@ -29,7 +29,7 @@ Every challenge is `Dataset(modalities=…, labels=…) → transforms → Colle
 - **modalities** — the tuple passed to the dataset. Vocabulary: `step` (3D truth
   deposits / segments — LUCiD calls these `edep`), `sensor` (raw readout), `hits`
   (per-particle decomposition of `sensor`; the **instance**-bearing modality),
-  `labl` (label dimension tables, requested via `labels=`).
+  `labl` (LUCiD label tables; JAXTPC reads pysupera's label file via `labels=`).
   - The LUCiD source doc's columns map as **`inst → hits`, `seg → step`**.
 - **labels** — JAXTPC: `labels=` names per-point labels (`segment_motif`,
   `segment_pid`, `segment_pdg`, `instance_fragment|particle|interaction`, …;
@@ -41,12 +41,13 @@ Every challenge is `Dataset(modalities=…, labels=…) → transforms → Colle
 
 ---
 
-## JAXTPC (LArTPC; wire/pixel auto-detected)
+## JAXTPC (LArTPC doraemon production; `readout='wire'|'pixel'`, docs/DORAEMON.md)
 
 | Challenge | modalities | labels | key transforms | Collect | config | status |
 |---|---|---|---|---|---|---|
 | 3D semantic seg (5-class motif) | `('step',)` | `('segment_motif',)` | `GridSample`, `RandomRotate/Flip` | `step`: coord/grid_coord/segment_motif, feat=coord+energy | **recipe** `configs/jaxtpc/semseg_5cls.py` (pimm training cfg: `…/semseg-pt-v3m2-jaxtpc-5cls.py`) | recipe ✓ |
-| 3D panoptic (fragment / particle) | `('step',)` | `('segment_motif','instance_fragment')` / `('segment_pid','instance_particle')` | `GridSample` | `step`: coord + those keys | — | planned |
+| 3D panoptic (pysupera's target) | `('step',)` | `('pysupera',)` | `Voxelize`, `RandomRotate/Flip` | `step`: coord/grid_coord/segment_motif/instance_particle | `configs/jaxtpc/final_panoptic.py` | recipe ✓ |
+| 3D panoptic (fragment / particle) | `('step',)` | `('fragment',)` / `('particle',)` | `GridSample` | `step`: coord + those keys | — | planned |
 | 3D self-supervised (SSL) | `('step',)` | — | `MultiCrop` (global/local) | `global`/`local`: coord/origin_coord/feat | `configs/jaxtpc/ssl_step.py` | recipe ✓ |
 | Interaction grouping | `('step',)` | `('instance_interaction',)` | `GridSample` | `step`: coord/instance_interaction | — | planned |
 | Raw-readout SSL | `('sensor',)` | — | `MultiCrop` (no geom aug — index space) | `global`/`local`: coord/feat | `configs/jaxtpc/ssl_sensor.py` | recipe ✓ |
@@ -115,9 +116,11 @@ per-segment Cherenkov (needs physics-key names); optical waveform model (TBD).
 
 ### Real data roots (verified loading)
 
+JAXTPC: `JAXTPCDataset('/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data', 'wire'|'pixel', tasks=...)`
+(examples: `examples/doraemon/`).
+
 | Dataset | `data_root` | `dataset_name` | `split` |
 |---|---|---|---|
-| JAXTPC (wire) | `/sdf/data/neutrino/doraemon/wire_test_00_00_02` | `sim_wire` | `run_0027575715` (type-first: `sensor/run_*/…`; 46 runs on disk as of 2026-07) |
 | LUCiD (WAND) | `/sdf/data/neutrino/cjesus/DORAEMON/OLD/SK_like/config_NNNNNN` | `wc` | `''` |
 | LUCiD step view | `/sdf/data/neutrino/omara/wand_sk_like_step/config_NNNNNN` | `wc` | `''` |
 | Optical (label) | `/sdf/data/neutrino/doraemon/optical_test_00_00_02/wire/run_NNNNNNNNNN/sensor_optical` | `test_00_00_02_wire` | `''` |
@@ -128,12 +131,11 @@ per-segment Cherenkov (needs physics-key names); optical waveform model (TBD).
 > the toy-run validation below predates the move — re-validate the loader
 > against the new files before relying on it.
 
-`examples/toy_run.py` was run against these. Loaded + ran a toy model end-to-end:
+`examples/toy_run.py` was run against these (JAXTPC then on the old 1M test
+layout, since replaced). Loaded + ran a toy model end-to-end:
 JAXTPC ssl_step/ssl_sensor; LUCiD ssl_sensor/ssl_hits/perpmt_seg_hits (WAND
 config_000001); Optical interaction (**K=4836 chunks / 72.2M packed samples /
 24 interaction classes** on 2 real events). Real-data findings:
-- **JAXTPC `labl` absent** at that path → supervised JAXTPC seg can't load there
-  (deferred anyway). Non-supervised JAXTPC works.
 - **DONE — LUCiD step↔`edep` via a symlink mirror:** the LUCiD step reader globs
   `step/wc_step_*` but WAND ships `edep/wc_edep_*`.
   `scripts/make_wand_step_mirror.sh` builds

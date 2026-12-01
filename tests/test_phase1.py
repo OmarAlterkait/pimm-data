@@ -1,4 +1,4 @@
-"""Phase 1 — labels (labl -> labels=), G1 seeding, G2 name pass-through."""
+"""Phase 1 — labels=, G1 seeding, G2 name pass-through."""
 import hashlib
 
 import numpy as np
@@ -13,8 +13,8 @@ def _seg_fp(a):
 
 
 def _jds(root, modalities, **kw):
-    return JAXTPCDataset(data_root=root, split='', dataset_name='sim',
-                         modalities=modalities, min_deposits=0, max_len=2, **kw)
+    return JAXTPCDataset(data_root=root, readout='wire',
+                         modalities=modalities, max_len=2, **kw)
 
 
 def test_labels_no_warn_when_all_decoratable(jaxtpc_data_root):
@@ -49,8 +49,8 @@ def test_namespaced_multimodality_collect(jaxtpc_data_root):
     (step_coord, sensor_wire, …) + _roles, each part its OWN offset, junk dropped."""
     from pimm_data import collate_fn
     ds = JAXTPCDataset(
-        data_root=jaxtpc_data_root, split='', dataset_name='sim',
-        modalities=('step', 'sensor'), labels='segment_pdg', min_deposits=0, max_len=2,
+        data_root=jaxtpc_data_root, readout='wire',
+        modalities=('step', 'sensor'), labels='segment_pdg', max_len=2,
         transform=[dict(type='Collect', parts={
             'step':   dict(keys=('coord', 'segment_pdg'), feat_keys=('coord', 'energy')),
             'sensor': dict(keys=('wire', 'time', 'value', 'plane_gid')),
@@ -80,8 +80,8 @@ def test_sensor_consumed_sparse_no_densify(jaxtpc_data_root):
     as a 2D point cloud (coord/feat) with NO densify step — densify is opt-in."""
     from pimm_data import collate_fn
     ds = JAXTPCDataset(
-        data_root=jaxtpc_data_root, split='', dataset_name='sim',
-        modalities=('step', 'sensor'), labels='segment_pdg', min_deposits=0, max_len=2,
+        data_root=jaxtpc_data_root, readout='wire',
+        modalities=('step', 'sensor'), labels='segment_pdg', max_len=2,
         transform=[dict(type='Collect', parts={
             'step':   dict(keys=('coord', 'segment_pdg'), feat_keys=('coord', 'energy')),
             'sensor': dict(keys=('coord',), feat_keys=('coord', 'energy')),
@@ -95,9 +95,9 @@ def test_sensor_consumed_sparse_no_densify(jaxtpc_data_root):
 # --- Phase 3: optional densify scoped to a namespaced modality ------------
 
 def test_transcode_preserves_identity_attrs(jaxtpc_data_root, tmp_path):
-    """Re-codec'ing a shard must preserve the 3-tuple identity inputs
-    (source_event_idx / global_event_offset / file_index) — otherwise the
-    identity-based holdout split silently moves (real-data finding F1)."""
+    """Re-codec'ing a shard must preserve its event identity (the dprod
+    ``event_id`` per entry) — otherwise the identity-based holdout split
+    silently moves (real-data finding F1)."""
     import glob
     import importlib.util
     import os
@@ -110,9 +110,8 @@ def test_transcode_preserves_identity_attrs(jaxtpc_data_root, tmp_path):
     tc = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(tc)
 
-    shards = (glob.glob(os.path.join(jaxtpc_data_root, 'step', '*.h5'))
-              or glob.glob(os.path.join(jaxtpc_data_root, '**', '*step*.h5'),
-                           recursive=True))
+    shards = glob.glob(os.path.join(jaxtpc_data_root, 'edepsim', '*',
+                                    '*_step.h5'))
     assert shards, "no step shard in the fixture"
     src = shards[0]
     before = read_shard_meta(src)
@@ -120,12 +119,10 @@ def test_transcode_preserves_identity_attrs(jaxtpc_data_root, tmp_path):
     tc.transcode_file(src, dst, tc.codec_kwargs('lzf'))   # built-in codec, no plugin
     after = read_shard_meta(dst)
 
-    assert after['global_event_offset'] == before['global_event_offset']
-    assert after['file_index'] == before['file_index']
-    sb, sa = before['source_event_idx'], after['source_event_idx']
-    assert (sa is None) == (sb is None)
-    if sb is not None:
-        assert np.array_equal(sa, sb)
+    assert before['event_ids'] is not None
+    np.testing.assert_array_equal(after['event_ids'], before['event_ids'])
+    np.testing.assert_array_equal(after['present_events'],
+                                  before['present_events'])
 
 
 def test_g2_bare_collect_passes_name_split():

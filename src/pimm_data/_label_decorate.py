@@ -10,7 +10,7 @@ without bespoke code per axis.
 
 Two gather kinds, selected by whether the labl table is positionally indexed
 (LUCiD ``per_particle``/``per_track`` — ``keyed_by=None``) or value-keyed
-(JAXTPC ``track_ids`` — ``keyed_by`` is the key column). The only
+(``keyed_by`` is the key column). The only
 detector-specific piece is the ``fk_resolver`` (which per-point FK feeds an
 axis); everything else is shared.
 
@@ -35,7 +35,7 @@ def gather_with_fill(fk, column, keyed_by=None, fill=-1):
 
     ``keyed_by=None`` → positional index (``column[fk]`` with a bounds mask).
     Otherwise ``keyed_by`` is the value table that ``fk`` indexes by value
-    (searchsorted, match-verified) — the JAXTPC ``track_ids`` case.
+    (searchsorted, match-verified).
     """
     fk = np.asarray(fk)
     # Output dtype must hold both the column values and the (-1) fill sentinel.

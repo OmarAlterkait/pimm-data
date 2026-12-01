@@ -1,6 +1,6 @@
 """
 JAXTPCStepDepositReader — the readout simulation's view of the step file
-(JAXTPC format 3, ``step_deposit/``).
+(JAXTPC ``step_deposit/``).
 
 Per entry and ``volume_V``, rows are the steps inside volume V in step-file
 order:
@@ -15,8 +15,8 @@ order:
                        window
 
 Output, per volume ``v``: ``{v: {'rows', 'group' (0-based, volume-local),
-'n_groups', 'charge', 'photons', 'in_window'}}``. The file is not
-self-contained: the rows index the edep-sim step file of the same entry.
+'n_groups', 'charge', 'photons', 'in_window'}}``. The rows index the edep-sim
+step file's entry of the same ``event_id``.
 """
 
 import numpy as np
@@ -25,31 +25,29 @@ from ._base import ShardReaderBase
 
 
 class JAXTPCStepDepositReader(ShardReaderBase):
-    """Reads ``step_deposit`` files (one per readout).
+    """Reads ``step_deposit`` files (one per readout task).
 
     Parameters
     ----------
-    data_root, split, dataset_name, files : as every shard reader.
+    files : str or list
+        File globs / paths.
     volume : int or None
         Read only this volume.
     """
 
     _MODALITY = 'step_deposit'
 
-    def __init__(self, data_root, split='train', dataset_name='sim',
-                 volume=None, files=None):
-        self.data_root = data_root
+    def __init__(self, files, volume=None):
         self.files = files
-        self.split = split
-        self.dataset_name = dataset_name
+        self.data_root = self.split = ''
+        self.dataset_name = 'jaxtpc'
         self.volume = volume
         self._init_shards()
 
     def read_event(self, idx):
         f, event_key = self._locate_event(idx)
-        evt = f[event_key]
         out = {}
-        for vk, vg in evt.items():
+        for vk, vg in f[event_key].items():
             if not vk.startswith('volume_'):
                 continue
             v = int(vk[len('volume_'):])
@@ -65,14 +63,12 @@ class JAXTPCStepDepositReader(ShardReaderBase):
                 raise ValueError(f'{vg.name}: step_index rows not increasing')
             d = dict(rows=rows,
                      group=np.repeat(np.arange(len(runs), dtype=np.int32), runs),
-                     n_groups=len(runs))
-            for k in ('charge', 'photons'):
-                if k in vg:
-                    d[k] = vg[k][()].astype(np.float32)
-            if 'in_window' in vg:
-                d['in_window'] = vg['in_window'][()].astype(np.uint8)
+                     n_groups=len(runs),
+                     charge=vg['charge'][()].astype(np.float32),
+                     photons=vg['photons'][()].astype(np.float32),
+                     in_window=vg['in_window'][()].astype(np.uint8))
             for k in ('charge', 'photons', 'in_window'):
-                if k in d and len(d[k]) != n:
+                if len(d[k]) != n:
                     raise ValueError(f'{vg.name}: {len(d[k])} {k}, {n} steps')
             out[v] = d
         return out

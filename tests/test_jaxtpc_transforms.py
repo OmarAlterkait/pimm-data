@@ -18,9 +18,8 @@ from pimm_data.transform import TRANSFORMS
 # --- fixtures: one dataset per modality config ------------------------------
 
 def _ds(root, modalities, **kw):
-    defaults = dict(data_root=root, split='', dataset_name='sim',
-                    modalities=modalities, min_deposits=0,
-                    max_len=2)
+    defaults = dict(data_root=root, readout='wire',
+                    modalities=modalities, max_len=2)
     defaults.update(kw)
     return JAXTPCDataset(**defaults)
 
@@ -74,7 +73,10 @@ def _run(sample, modality, transforms):
 def test_step_3d_normalize_coord(step_sample):
     out = _run(step_sample, 'step', [
         dict(type='NormalizeCoord', center=[0, 0, 0], scale=4000.0)])
-    assert np.max(np.linalg.norm(out['coord'], axis=1)) < 2.0, \
+    # steps inside the detector (edep-sim also records steps outside it)
+    inside = out['volume_id'].ravel() >= 0
+    assert inside.any()
+    assert np.max(np.linalg.norm(out['coord'][inside], axis=1)) < 2.0, \
         "after scale=4000 mm, radius should be roughly bounded"
 
 
@@ -277,7 +279,7 @@ def test_recipe_3d_supervised_step(jaxtpc_data_root):
 
 
 def test_recipe_2d_supervised_hits(jaxtpc_data_root):
-    """2D supervised-on-hits pipeline (hits+labl combo)."""
+    """2D supervised-on-hits pipeline (hits + labels)."""
     ds = _ds(jaxtpc_data_root, ('hits',), labels=_LABELS,
              transform=[
                  dict(type='Apply', on='hits', transforms=[
