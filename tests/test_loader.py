@@ -19,6 +19,7 @@ _STEP = dict(type='Collect', part='step', keys=('coord',),
 
 
 def _ds(root, transform, modalities=('sensor',), **kw):
+    kw.setdefault('max_len', 4)      # a real task is 1,000 events
     return JAXTPCDataset(data_root=root, readout='wire',
                          modalities=modalities, wire_lengths_per_plane=_WL,
                          transform=transform, **kw)

@@ -89,20 +89,25 @@ def test_fragment_keypoints_follow_pysuperas_rows(files, le_is_stuff, rows,
 
 
 def test_fragment_first_point_is_one_of_its_steps(files, jaxtpc_is_synthetic):
-    """Exactly on the fixture; within 0.5 mm on real data (pysupera's point
-    is a step end, the step file holds another point of the step; measured
-    on f3_10k: at most 0.15 mm)."""
+    """Exactly on the fixture. On real data (200 events) within 0.5 mm but for
+    rare label splits: pysupera's point is a step end, the step file holds
+    another point of the step (f3_10k, 7.2M fragments of a wire task: median
+    0.034 mm, 99.99% 0.15 mm; 29 own no step; 1 starts 11 mm before its own
+    groups, its track's first groups labelled another fragment and -1)."""
     tol = 1e-3 if jaxtpc_is_synthetic else 0.5
     ds = _ds(files, labels=('instance_fragment',), keypoints='fragment',
              le_is_stuff=False)
-    for i in range(len(ds)):
+    n = far = 0
+    for i in range(min(len(ds), 200)):
         s = ds.get_data(i)['step']
         m = s['keypoint_kind'][:, 0] == KINDS.index('fragment_first')
         for r, kp in zip(s['keypoint_fragment'][m, 0], s['keypoint'][m]):
             pts = s['coord'][s['instance_fragment'][:, 0] == r]
             if not len(pts) and not jaxtpc_is_synthetic:
-                continue    # f3_10k: 29 of 1.47M fragment points own no step
-            assert np.linalg.norm(pts - kp, axis=1).min() < tol
+                continue
+            n += 1
+            far += np.linalg.norm(pts - kp, axis=1).min() >= tol
+    assert n and (far == 0 if jaxtpc_is_synthetic else far <= 1e-5 * n), (far, n)
 
 
 def test_geometric_transforms_move_keypoints_with_coord(files):

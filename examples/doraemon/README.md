@@ -170,6 +170,15 @@ pixel hits, among them every group pysupera left without a fragment).
   threshold gets fragment -1: 0.9% of the groups with hits, 0.06% of the hits
   (20 events; single steps of about 8 keV, LE scatters and Ar recoils). Their
   points are -1 (ignored by `ignore_index=-1`). Wire has none.
+- **Fragment keypoints off their steps (rare).** On a wire task (1,000 events,
+  7.2M fragments) a fragment's first point is a median 0.034 mm from its own
+  steps (99.99%: 0.15 mm). 29 fragments own no step. One (event 421 of
+  j000000-000004, a delta) starts 11 mm before its own steps: pysupera labelled
+  its track's first groups with another fragment and -1.
+- **With `le_is_stuff=False`** an LE fragment keeps its particle's instance
+  (pysupera puts LE fragments inside non-LE particles) but its points are pid
+  `le`, so one particle carries two pid classes. The default (`True`) makes
+  them stuff (-1).
 - **Pixel hits charge** is in electron/us (mean induced current over a 0.5 us
   tick), wire in electrons.
 

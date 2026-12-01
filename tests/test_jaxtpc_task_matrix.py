@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 from pimm_data import JAXTPCDataset
+from pimm_data._resolve import MOTIF_NAMES
 
 MODS = ('step', 'sensor', 'hits')
 COMBOS = [c for n in (1, 2, 3) for c in combinations(MODS, n)]
@@ -99,14 +100,24 @@ def test_labels_are_exactly_what_is_asked(jaxtpc_data_root):
         assert {'segment_pdg', 'is_primary', 'momentum', 'vertex'} <= set(obj[on])
 
 
-def test_pid_is_constant_on_particles_motif_on_fragments(jaxtpc_data_root):
-    """The panoptic pairs: a class is a property of one instance level."""
+@pytest.mark.parametrize('le_is_stuff', [True, False])
+def test_pid_is_constant_on_particles_motif_on_fragments(jaxtpc_data_root,
+                                                        le_is_stuff):
+    """The panoptic pairs: a class is a property of one instance level. With
+    le_is_stuff=False an LE fragment keeps its particle's instance but its
+    points are pid le (pysupera puts LE fragments in non-LE particles), so
+    the particle pair holds on the non-LE points."""
     s = make_ds(jaxtpc_data_root, ('step',), labels='all',
-                le_is_stuff=False).get_data(0)['step']
+                le_is_stuff=le_is_stuff).get_data(0)['step']
+    le = s['segment_motif'][:, 0] == MOTIF_NAMES.index('le')
+    if le_is_stuff:
+        assert (s['instance_fragment'][le, 0] == -1).all()
     for cls, inst in (('segment_motif', 'instance_fragment'),
                       ('segment_pid', 'instance_particle'),
                       ('segment_pid', 'instance_fragment')):
         c, i = s[cls][:, 0], s[inst][:, 0]
+        if not le_is_stuff and inst == 'instance_particle':
+            c, i = c[~le], i[~le]
         for r in np.unique(i[i >= 0]):
             assert len(np.unique(c[i == r])) == 1, (cls, inst, r)
 
