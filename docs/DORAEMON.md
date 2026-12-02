@@ -51,9 +51,9 @@ steps and hits are linked with or without the label file. With it,
 `group.fragment` references `particle`.
 
 Truth chain: step row -> `step_deposit` group -> label `volume_V/fragment_id[g-1]`
--> fragment row -> instance -> interaction. A group can carry hits and still
-have no fragment (-1): measured on f3_10k pixel event 999, 534 such groups;
-wire event 437, none. Their points are unlabelled. A point's labels are its group's,
+-> fragment row -> instance -> interaction. A group with no hits has no
+fragment (-1); on f3_10k every hit has one (pixel rerun: 0 of 473M hits
+unlabelled, 200 events). Unlabelled points are -1. A point's labels are its group's,
 resolved once per group and gathered per point (`_resolve.resolve_by_group`).
 Labels: `docs/LABELS.md`.
 
@@ -84,11 +84,7 @@ the hits threshold, the sensor where the sum of all groups passes the sensor
 threshold, so the two do not cover the same cells):
 `hits_on_sensor_only=True` drops the hits on no sensor cell;
 `sensor_group=True` gives each sensor cell `group`, that of its
-largest-|charge| hit (-1: no hit), so `labels=` label sensor cells;
-`sensor_from_hits=True` (pixel only) builds `sensor` from the hits instead of
-the sensor file — per cell the sum of every group's charge, kept where
-`|sum|` passes the hits file's `sensor_threshold` (a number: that threshold) —
-with `group` on every cell.
+largest-|charge| hit (-1: no hit), so `labels=` label sensor cells.
 
 ## Compared with LUCiD WAND
 
