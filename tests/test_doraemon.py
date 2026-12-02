@@ -387,32 +387,3 @@ def test_sensor_group(sample, tmp_path):
     assert n_none > 0                   # the fixture's extra cells have no hit
     with pytest.raises(ValueError, match='sensor_group'):
         JAXTPCDataset(copy, ro, modalities=('hits',), sensor_group=True)
-
-
-def test_sensor_from_hits(sample, tmp_path):
-    ro, data = sample
-    if ro == 'wire':
-        with pytest.raises(ValueError, match='sensor_from_hits'):
-            JAXTPCDataset(data, ro, modalities=('sensor',), sensor_from_hits=0)
-        return
-    copy = _copy(data, tmp_path)
-    for p in production_files(copy, ro)['sensor']:
-        os.remove(p)                    # never opened
-    hits = JAXTPCDataset(copy, ro, modalities=('hits',), labels='all')
-    for thr in (0.0, 1000.0):
-        ds = JAXTPCDataset(copy, ro, modalities=('sensor',), labels='all',
-                           sensor_from_hits=thr)
-        assert ds.sensor_reader is None
-        for i in range(len(ds)):
-            h, s = hits.get_data(i)['hits'], ds.get_data(i)['sensor']
-            assert s['planes'] == h['planes'] and s['coord'].shape[1] == 3
-            tot = {}
-            for c, q in zip(_cells(h), h['energy'][:, 0].tolist()):
-                tot[c] = tot.get(c, 0.0) + q
-            want = sorted(c for c, q in tot.items() if abs(q) >= thr)
-            assert _cells(s) == want
-            np.testing.assert_allclose(s['energy'][:, 0],
-                                       [tot[c] for c in want], rtol=1e-5)
-            best = _top_hit(h)
-            np.testing.assert_array_equal(s['group'], [best[c][1] for c in want])
-            assert 'segment_motif' in s and 'raw' in s

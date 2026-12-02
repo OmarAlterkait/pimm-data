@@ -139,21 +139,14 @@ class JAXTPCDataset(ShardEventDataset):
         ``charge``, ``photons``.
     hits_on_sensor_only : bool
         Drop the hits whose cell (plane and coordinates) is not a sensor
-        cell. A group's hits are kept where its own share passes the hits
-        threshold, the sensor where the sum of all groups passes the sensor
-        threshold, so some hits sit on no sensor cell (pixel f3_10k: 2.5%).
-        Reads the sensor file.
+        cell. Wire hits are not gated on the sensor; pixel hits are stored
+        on sensor cells only (f3_10k: 2 of 473M off it). Reads the sensor
+        file.
     sensor_group : bool
         Give each sensor cell a ``group`` (``('ref', 'group')``): the group
         of the largest-|charge| hit in that cell, -1 for a cell no hit is
         in. With ``labels=``, sensor cells are labelled through it like
         step and hits. Reads the hits file.
-    sensor_from_hits : bool or float
-        Pixel only: build ``sensor`` from the hits instead of the sensor
-        file (not opened): per cell the sum of every group's hit charge,
-        kept where ``|sum|`` passes the threshold — the hits file's
-        ``sensor_threshold`` for True, else this number (0: every hit
-        cell). Implies ``sensor_group`` (every cell has a group).
     allow_partial : bool
         A task missing a file, or an event missing from a file, raises by
         default; True warns and reads what every modality has.
@@ -183,7 +176,6 @@ class JAXTPCDataset(ShardEventDataset):
         include_physics=True,
         hits_on_sensor_only=False,
         sensor_group=False,
-        sensor_from_hits=False,
         transform=None,
         loop=1,
         max_len=-1,
@@ -203,7 +195,7 @@ class JAXTPCDataset(ShardEventDataset):
         if labels is not None:
             labels = _resolve.expand(labels)
             if not {'step', 'hits'} & set(self._modalities) \
-                    and not (sensor_group or sensor_from_hits is not False):
+                    and not sensor_group:
                 raise ValueError(
                     "labels= labels step or hits points, or sensor cells with "
                     f"sensor_group=True; modalities={self._modalities} has "
@@ -224,15 +216,8 @@ class JAXTPCDataset(ShardEventDataset):
         if sensor_group and 'sensor' not in self._modalities:
             raise ValueError("sensor_group= labels sensor cells; modalities="
                              f"{self._modalities} has no 'sensor'")
-        if sensor_from_hits is not False and (
-                readout != 'pixel' or 'sensor' not in self._modalities):
-            raise ValueError(
-                "sensor_from_hits= builds the pixel sensor from the hits: it "
-                "needs readout='pixel' and 'sensor' in modalities (wire hits "
-                "precede the field response and do not sum to the sensor)")
         self._hits_on_sensor_only = hits_on_sensor_only
-        self._sensor_from_hits = sensor_from_hits
-        self._sensor_group = sensor_group or sensor_from_hits is not False
+        self._sensor_group = sensor_group
         self._keypoints = keypoints
         self._readout_type = readout
         self._volume = volume
@@ -249,8 +234,6 @@ class JAXTPCDataset(ShardEventDataset):
         # both options match hits to sensor cells: both files are read
         read = set(self._modalities) | (
             {'sensor', 'hits'} if hits_on_sensor_only or sensor_group else set())
-        if sensor_from_hits is not False:      # the hits, not the sensor file
-            read = (read | {'hits'}) - {'sensor'}
         need = sorted(read) + (['step_deposit'] if 'step' in read else []) + (
             ['label'] if use_label else [])
         missing = [m for m in need if not files.get(m)]
@@ -283,11 +266,6 @@ class JAXTPCDataset(ShardEventDataset):
                                                 planes=planes)
         if use_label:
             self.label_reader = JAXTPCLabelReader(files['label'], volume=volume)
-        if sensor_from_hits is True:
-            from ._shard_meta import read_shard_meta
-            sensor_from_hits = float(read_shard_meta(
-                self.hits_reader.h5_files[0])['config_attrs']['sensor_threshold'])
-        self._sensor_from_hits = sensor_from_hits
 
         self._canonical_reader = (self.step_deposit_reader or self.hits_reader
                                   or self.sensor_reader or self.label_reader)
@@ -324,14 +302,11 @@ class JAXTPCDataset(ShardEventDataset):
             hits = self.hits_reader.read_event(real_idx)
         if self.sensor_reader is not None:
             sensor = self.sensor_reader.read_event(real_idx)
-        elif self._sensor_from_hits is not False:
-            sensor, sensor_gid = _sensor_from_hits(
-                hits, COORDS[self._readout_type], self._sensor_from_hits)
-        group = self._sensor_group and sensor_gid is None
-        if self._hits_on_sensor_only or group:
+        if self._hits_on_sensor_only or self._sensor_group:
             hits, g = self._match_cells(hits, sensor,
-                                        self._hits_on_sensor_only, group)
-            sensor_gid = g if group else sensor_gid
+                                        self._hits_on_sensor_only,
+                                        self._sensor_group)
+            sensor_gid = g if self._sensor_group else None
         if sensor_gid is not None:
             refs['sensor'] = (sorted(sensor), [sensor_gid[p] for p in
                                                sorted(sensor)])
@@ -702,23 +677,6 @@ def _top_cells(key, q):
     i = np.flatnonzero(a == np.maximum.reduceat(a, head)[seg])
     first = i[np.r_[True, seg[i][1:] != seg[i][:-1]]]
     return k[head], tot, o[first]
-
-
-def _sensor_from_hits(hits, cols, threshold):
-    """Per plane, the cells of ``hits`` (raw reader dicts) with the sum of
-    every group's charge, kept where ``|sum| >= threshold``: the sensor
-    image as the hits give it (``JAXTPCSensorReader`` layout, ``value``).
-    Returns ``(sensor, group)``, ``group`` per plane each cell's
-    volume-local group: that of its largest-|charge| hit."""
-    out, gid = {}, {}
-    for p, h in hits.items():
-        _, tot, top = _top_cells(_cell_keys(cols, h)[0], h['charge'])
-        keep = np.abs(tot) >= threshold
-        top = top[keep]
-        out[p] = {c: h[c][top] for c in cols}
-        out[p]['value'] = tot[keep].astype(np.float32)
-        gid[p] = h['group_id'][top]
-    return out, gid
 
 
 def _group_base(counts):

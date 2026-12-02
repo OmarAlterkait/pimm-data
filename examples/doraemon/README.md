@@ -55,7 +55,7 @@ bash examples/doraemon/run_examples.sh wire      # or pixel: every example below
 | `hits_labl.py` | hits | `('pysupera',)` | per-plane 2D panoptic on hit entries |
 | `step_hits_labl.py` | step + hits | `'all'` | correspondence: both reference the same `group` rows; fragment, particle and interaction tables as object targets |
 | `keypoints.py` | step | `'all'` | particle, fragment and vertex keypoints in 3D |
-| `sensor_labl.py` | sensor (pixel) | `('pysupera',)` | the pixel image with a label per cell: `real` (the sensor file, `sensor_group=True`) or `hits` (built from the hits, `sensor_from_hits=True`) |
+| `sensor_labl.py` | sensor (pixel) | `('pysupera',)` | the pixel image with a label per cell (`sensor_group=True`) |
 | `no_labl.py` | step + hits + sensor | none | self-supervised; step and hits still linked by `group` |
 
 Each one prints one event's parts and a collated batch (or the keypoints).
@@ -135,41 +135,25 @@ a part `keypoint`. They are not projected to hits. See `docs/LABELS.md` (Keypoin
 | step + hits | both, linked by `group` | + labels and the object tables |
 | sensor | readout | (sensor carries no labels) |
 
-## Pixel readout with labels: which to use
+## Pixel readout with labels
 
 The sensor carries no group, so a label reaches a sensor cell through the hits
-in it. Two ways, both pixel (wire hits are before the field response, so they
-neither sum to the wire sensor nor label it):
-
-| | `sensor_group=True` (the sensor file) | `sensor_from_hits=True` (no sensor file) |
-|---|---|---|
-| image | the detector's readout | the sum of the hits per cell, cut at 20 |
-| real cells kept | all | 73.5% (99.1% of the charge) |
-| cells labelled | 76.9% (the rest have no hit: -1) | all of its cells |
-| cells within 10% of the sensor | all (it is the sensor) | 78% of the shared cells |
-| `get_data` with labels | 0.25 s | 0.20 s |
-
-Measured on 20 events of task j000000-000004. Use the sensor file for a model
-meant to read the detector's image; the hits sum when every cell must carry a
-label. `hits_on_sensor_only=True` drops the hits on no sensor cell (2.6% of
-pixel hits, among them every group pysupera left without a fragment).
+in it: `sensor_group=True` gives each cell the group of its largest-|charge|
+hit. JAXTPC (main 7e3ce6d, the f3_10k pixel rerun) stores pixel hits only on
+sensor cells and always keeps a cell's largest entry, so every sensor cell has
+a hit. Measured on 200 events (the first and last of every pixel task): 1 of
+122,593,396 sensor cells has no hit, 2 of 473,406,230 hits sit on no sensor
+cell (float ties at the threshold, fixed in JAXTPC #27, not in this data);
+`get_data` with labels 0.30 s per event (613k cells). Wire hits are the
+collected charge before the field response: they neither sum to the wire
+sensor nor label it.
 
 ## Known issues (f3_10k)
 
-- **Pixel sensor is not the sum of the pixel hits.** Hits keep a group's
-  contribution to a cell only when it is at least 10 (electron/us); the sensor
-  sums every group's full contribution and keeps cells of at least 20. Measured
-  on events 0 and 999 of task j000000-000004: 20-26% of sensor cells have no
-  hit (several sub-10 pieces summing over 20, values about 20-56); in about 25%
-  of the cells in both, the sensor is more than 10% above the hits (small cells
-  shared by many groups); 0.4-0.6% of hit cells with a sum of at least 20 are
-  not in the sensor. No time or pixel offset. Wire hits are the collected
-  charge before the field response, so wire hits never sum to the wire sensor.
-- **Pixel groups with hits but no fragment.** pysupera labels pixel from the
-  hits on the sensor, so a group whose cells are all below the sensor
-  threshold gets fragment -1: 0.9% of the groups with hits, 0.06% of the hits
-  (20 events; single steps of about 8 keV, LE scatters and Ar recoils). Their
-  points are -1 (ignored by `ignore_index=-1`). Wire has none.
+- **Pixel hits do not sum to the sensor.** A cell's stored entries are those
+  above the hits threshold (10, electron/us) plus its largest; smaller ones are
+  dropped, so the stored entries sum below the cell's sensor value (in 26.8% of
+  cells below the sensor threshold, 49 events of the 50-event test run).
 - **Fragment keypoints off their steps (rare).** On a wire task (1,000 events,
   7.2M fragments) a fragment's first point is a median 0.034 mm from its own
   steps (99.99%: 0.15 mm). 29 fragments own no step. One (event 421 of

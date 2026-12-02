@@ -11,9 +11,9 @@ Use (PYTHONPATH=<pimm-data>/examples/doraemon, or copy this file next to your co
     val = dataset('pixel', modalities=('hits',), labels=('pysupera',), split='val')
     x = train.get_data(0)            # nested numpy dict: {'step': {...}, ...}
 
-    # pixel image with a label on every cell: built from the hits (no sensor file read)
+    # pixel image with a label on every cell: each cell takes its largest hit's group
     img = dataset('pixel', modalities=('sensor',), labels=('pysupera',),
-                  sensor_from_hits=True)
+                  sensor_group=True)
 
 Layout, labels, keypoints, examples and known issues: examples/doraemon/README.md and
 docs/DORAEMON.md in the pimm-data repo.
@@ -47,7 +47,7 @@ def dataset(readout='wire', modalities=('step',), labels='all', split='all', **k
     """JAXTPCDataset over this production. readout: 'wire' or 'pixel'. modalities:
     any of 'step', 'hits', 'sensor'. labels: 'all', a level ('pysupera', 'fragment',
     'particle', 'interaction'), keys, or None. kw goes to JAXTPCDataset (transform,
-    keypoints, volume, sensor_group, sensor_from_hits, hits_on_sensor_only, ...)."""
+    keypoints, volume, sensor_group, hits_on_sensor_only, ...)."""
     return JAXTPCDataset(ROOT, readout, tasks=split_tasks(readout, split),
                          modalities=tuple(modalities), labels=labels, **kw)
 
