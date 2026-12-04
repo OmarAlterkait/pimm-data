@@ -501,7 +501,8 @@ def production_task(i, merge=1):
 
 
 def make_production_sample(outdir, readout='wire', n_events=3, n_tasks=2,
-                           merge=2, n_volumes=2, n_groups=6, seed=0):
+                           merge=2, n_volumes=2, n_groups=6, seed=0,
+                           empty_volume=True):
     """A dprod campaign under ``{outdir}/data``; returns that ``data`` root.
 
     ``n_tasks`` tasks of ``n_events`` events, each task over ``merge``
@@ -525,6 +526,11 @@ def make_production_sample(outdir, readout='wire', n_events=3, n_tasks=2,
     that are neither a fragment nor an instance have none (NaN). About 80%
     of groups have hits on each plane; about a quarter of the steps reach
     no plane in the window.
+
+    With ``empty_volume`` the last event of every task has nothing in
+    volume 0 (no step, group, hit or sensor cell), as production has when no
+    charge reaches a volume inside the readout window: every group and
+    dataset is still written, zero-length.
     """
     assert readout in ('wire', 'pixel'), readout
     rng = np.random.default_rng(seed)
@@ -542,8 +548,11 @@ def make_production_sample(outdir, readout='wire', n_events=3, n_tasks=2,
         job = i * merge + np.arange(n_events) * merge // max(n_events, 1)
         job_event = np.array([int((job[:e] == job[e]).sum())
                               for e in range(n_events)])
-        events = [_production_event(rng, readout, n_volumes, n_groups, grid)
-                  for _ in range(n_events)]
+        events = [_production_event(
+            rng, readout, n_volumes,
+            [0 if empty_volume and e == n_events - 1 and v == 0 else n_groups
+             for v in range(n_volumes)], grid)
+            for e in range(n_events)]
         for jid in np.unique(job):
             sel = np.flatnonzero(job == jid)
             with h5py.File(j(data, 'edepsim', 'j000000',
@@ -558,6 +567,7 @@ def make_production_sample(outdir, readout='wire', n_events=3, n_tasks=2,
             for g, ev in zip(_dprod(f, ids, job, job_event), events):
                 for v, d in enumerate(ev['volumes']):
                     vg = g.create_group(f'volume_{v}')
+                    vg.attrs['n_steps'] = len(d['rows'])
                     vg.create_dataset('step_index', data=np.diff(
                         d['rows'], prepend=0).astype(np.uint32))
                     vg.create_dataset('group_runs', data=d['runs'].astype(np.uint16))
@@ -567,7 +577,6 @@ def make_production_sample(outdir, readout='wire', n_events=3, n_tasks=2,
         with h5py.File(name('hits'), 'w') as f:
             _production_config(f, readout, 'hits', n_volumes)
             for g, ev in zip(_dprod(f, ids, job, job_event), events):
-                g.attrs['threshold'] = PRODUCTION_THRESHOLD
                 for v, d in enumerate(ev['volumes']):
                     vg = g.create_group(f'volume_{v}')
                     for pk, h in d['hits'].items():
@@ -656,7 +665,8 @@ def _production_config(f, readout, role, n_volumes):
 
 
 def _production_event(rng, readout, n_volumes, n_groups, grid):
-    """One event: steps, per volume groups / hits / sensor, label tables."""
+    """One event: steps, per volume groups / hits / sensor, label tables.
+    ``n_groups``: per volume (0: nothing in it)."""
     P = _N_PARTICLES
     ranges = _volume_ranges(n_volumes)
     cols = {c: [] for c in ('positions', 'de', 'dx', 'theta', 'phi', 't', 'p',
@@ -681,11 +691,12 @@ def _production_event(rng, readout, n_volumes, n_groups, grid):
     coords = ('py', 'pz', 'time') if readout == 'pixel' else ('wire', 'time')
     for v in range(n_volumes):
         lo, hi = ranges[v, :, 0] + 10, ranges[v, :, 1] - 10
-        owner = rng.integers(-1, 6, n_groups)
-        owner[0] = -1
-        runs = rng.integers(1, 6, n_groups)
-        rows = []
-        for g in range(n_groups):
+        ng = n_groups[v]
+        owner = rng.integers(-1, 6, ng)
+        owner[:1] = -1
+        runs = rng.integers(1, 6, ng)
+        rows = [np.zeros(0, np.int64)]
+        for g in range(ng):
             n = int(runs[g])
             o = int(owner[g])
             # a fragment's own track, or (every third group) another track
@@ -706,9 +717,9 @@ def _production_event(rng, readout, n_volumes, n_groups, grid):
                  photons=rng.uniform(1e3, 5e4, len(rows)),
                  in_window=inw.astype(np.uint8), hits={}, sensor={})
         for pk in planes:
-            hit = np.flatnonzero(rng.random(n_groups) < 0.8)
-            if not len(hit):
-                hit = np.array([n_groups - 1])
+            hit = np.flatnonzero(rng.random(ng) < 0.8)
+            if ng and not len(hit):
+                hit = np.array([ng - 1])
             sizes = rng.integers(1, 6, len(hit))
             if readout == 'pixel':
                 limits = (grid['n_pixels'][0], grid['n_pixels'][1],
@@ -732,13 +743,15 @@ def _production_event(rng, readout, n_volumes, n_groups, grid):
             d['hits'][pk] = h
             # the readout: the hit cells, deduplicated, plus a few more
             cells = np.stack(cells, 1)
-            extra = np.stack([rng.integers(0, min(lim, 120), 5)
+            extra = np.stack([rng.integers(0, min(lim, 120), 5 if ng else 0)
                               for lim in limits], 1)
             cells = np.unique(np.concatenate([cells, extra]), axis=0)
             sn = {'coords': {}}
             for k, c in enumerate(coords):
                 a = cells[:, k].astype(np.int64)
-                sn['coords'][c] = (int(a[0]), np.diff(a, prepend=a[0]).astype(np.int16))
+                # an empty plane: zero-length deltas, start 0
+                start = int(a[0]) if len(a) else 0
+                sn['coords'][c] = (start, np.diff(a, prepend=start).astype(np.int16))
             if readout == 'wire':
                 sn['pedestal'] = 410 if pk == 'Y' else 1843
                 # induction planes are bipolar: below the pedestal too
