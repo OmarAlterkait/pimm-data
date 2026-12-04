@@ -245,6 +245,14 @@ class MultiCrop:
         self.gname, self.lname = global_name, local_name
         self.max_size = int(max_size)
 
+    @staticmethod
+    def _random_center(coord):
+        """A uniformly random point of ``coord``; the origin when it has none
+        (an empty source part still yields its views, each with zero rows)."""
+        if coord.shape[0] == 0:
+            return np.zeros(coord.shape[1:], dtype=coord.dtype)
+        return coord[np.random.randint(coord.shape[0])]
+
     def _get_view(self, src, center, scale):
         coord = src['coord']
         max_size = min(self.max_size, coord.shape[0])
@@ -265,17 +273,17 @@ class MultiCrop:
         # global source: shared transform applied ONCE, then crops sampled from it
         gsrc = self.gshared(copy.deepcopy(src0))
         gcoord = gsrc['coord']
-        major = self._get_view(gsrc, gcoord[np.random.randint(gcoord.shape[0])], self.gscale)
+        major = self._get_view(gsrc, self._random_center(gcoord), self.gscale)
         globals_ = [major]
         for _ in range(self.gnum - 1):
-            c = major['coord'][np.random.randint(major['coord'].shape[0])]
+            c = self._random_center(major['coord'])
             globals_.append(self._get_view(gsrc, c, self.gscale))
         data_dict[self.gname] = self._pack(
             [self.gtrans(copy.deepcopy(v)) for v in globals_])
         # local crops: centers within the major global crop (co-location)
         locals_ = []
         for _ in range(self.lnum):
-            c = major['coord'][np.random.randint(major['coord'].shape[0])]
+            c = self._random_center(major['coord'])
             locals_.append(self._get_view(src0, c, self.lscale))
         data_dict[self.lname] = self._pack(
             [self.ltrans(copy.deepcopy(v)) for v in locals_])
