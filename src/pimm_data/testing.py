@@ -502,7 +502,7 @@ def production_task(i, merge=1):
 
 def make_production_sample(outdir, readout='wire', n_events=3, n_tasks=2,
                            merge=2, n_volumes=2, n_groups=6, seed=0,
-                           empty_volume=True):
+                           empty_volume=True, digitized=True):
     """A dprod campaign under ``{outdir}/data``; returns that ``data`` root.
 
     ``n_tasks`` tasks of ``n_events`` events, each task over ``merge``
@@ -530,7 +530,8 @@ def make_production_sample(outdir, readout='wire', n_events=3, n_tasks=2,
     With ``empty_volume`` the last event of every task has nothing in
     volume 0 (no step, group, hit or sensor cell), as production has when no
     charge reaches a volume inside the readout window: every group and
-    dataset is still written, zero-length.
+    dataset is still written, zero-length. ``digitized=False`` (wire): float
+    values with no pedestal, as JAXTPC writes without digitization.
     """
     assert readout in ('wire', 'pixel'), readout
     rng = np.random.default_rng(seed)
@@ -595,8 +596,9 @@ def make_production_sample(outdir, readout='wire', n_events=3, n_tasks=2,
             if readout == 'wire':
                 cfg.create_dataset('num_wires', data=np.array(
                     [grid['num_wires']] * n_volumes, np.int32))
-                cfg.create_dataset('pedestals', data=np.array(
-                    [[1843, 1843, 410]] * n_volumes, np.int32))
+                if digitized:
+                    cfg.create_dataset('pedestals', data=np.array(
+                        [[1843, 1843, 410]] * n_volumes, np.int32))
             for g, ev in zip(_dprod(f, ids, job, job_event), events):
                 for v, d in enumerate(ev['volumes']):
                     vg = g.create_group(f'volume_{v}')
@@ -606,9 +608,13 @@ def make_production_sample(outdir, readout='wire', n_events=3, n_tasks=2,
                             pg.attrs[f'{c}_start'] = start
                             pg.create_dataset(f'delta_{c}', data=delta)
                         pg.attrs['n_pixels'] = len(sn['values'])
-                        if readout == 'wire':
+                        values = sn['values']
+                        if readout == 'wire' and digitized:
                             pg.attrs['pedestal'] = sn['pedestal']
-                        pg.create_dataset('values', data=sn['values'])
+                        elif readout == 'wire':
+                            values = (values.astype(np.float32)
+                                      - np.float32(sn['pedestal']))
+                        pg.create_dataset('values', data=values)
         with h5py.File(j(sup, f'supera_{readout}_{task}.h5'), 'w') as f:
             f.attrs.update(layout='label', readout_type=readout,
                            point_source='deposits')
@@ -644,6 +650,7 @@ def _volume_ranges(n_volumes):
 def _dprod(f, ids, job, job_event):
     """``/dprod/events`` and one ``entry_NNNNNN`` per event; the entries."""
     ev = f.create_group('dprod/events')
+    ev.attrs['order'] = 'file'              # row k is entry k
     ev.create_dataset('event_id', data=np.asarray(ids, np.int64))
     ev.create_dataset('job_id', data=np.asarray(job, np.int64))
     ev.create_dataset('job_event', data=np.asarray(job_event, np.int64))
