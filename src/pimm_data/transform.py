@@ -1303,13 +1303,17 @@ class GridSample(object):
                 idx_select = np.cumsum(np.insert(count, 0, 0)[0:-1]) + i % count
                 idx_part = idx_sort[idx_select]
                 data_part = index_operator(data_dict, idx_part, duplicate=True)
+                # each part its own key list: index_operator(duplicate=True)
+                # hands every part the input's list, and the keys added below
+                # are this part's
+                data_part["index_valid_keys"] = list(data_part["index_valid_keys"])
                 data_part["index"] = idx_part
                 if self.return_inverse:
                     data_part["inverse"] = np.zeros_like(inverse)
                     data_part["inverse"][idx_sort] = inverse
                 if self.return_grid_coord:
                     data_part["grid_coord"] = grid_coord[idx_part]
-                    data_dict["index_valid_keys"].append("grid_coord")
+                    data_part["index_valid_keys"].append("grid_coord")
                 if self.return_min_coord:
                     data_part["min_coord"] = min_coord.reshape([1, 3])
                 if self.return_displacement:
@@ -1320,8 +1324,8 @@ class GridSample(object):
                         displacement = np.sum(
                             displacement * data_dict["normal"], axis=-1, keepdims=True
                         )
-                    data_dict["displacement"] = displacement[idx_part]
-                    data_dict["index_valid_keys"].append("displacement")
+                    data_part["displacement"] = displacement[idx_part]
+                    data_part["index_valid_keys"].append("displacement")
                 data_part_list.append(data_part)
             return data_part_list
         else:

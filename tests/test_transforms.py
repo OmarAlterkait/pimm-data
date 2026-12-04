@@ -137,3 +137,27 @@ def test_random_drop_actually_writes(monkeypatch):
     out = t({'energy': energy})['energy']
     assert out[0, 0] == 0.0 and out[1, 0] == 0.0   # dropped rows written
     assert out[2, 0] == 1.0 and out[3, 0] == 1.0   # untouched rows preserved
+
+
+def test_gridsample_test_mode_displacement_is_per_part():
+    """GridSample(mode='test') writes each part's own displacement (it wrote
+    the input dict, so a part carried the previous part's or none), and each
+    part gets its own index_valid_keys (the input's list was shared)."""
+    from pimm_data.transform import TRANSFORMS
+    rng = np.random.default_rng(0)
+    coord = rng.uniform(0, 0.2, (300, 3)).astype(np.float32)
+    data = {'coord': coord.copy(),
+            'energy': rng.uniform(0, 1, (300, 1)).astype(np.float32)}
+    gs = TRANSFORMS.build(dict(type='GridSample', grid_size=0.05, mode='test',
+                               return_grid_coord=True, return_displacement=True))
+    parts = gs(data)
+    assert len(parts) > 1
+    assert 'displacement' not in data
+    lists = [p['index_valid_keys'] for p in parts]
+    assert all(a is not b for a, b in zip(lists, lists[1:]))
+    for p in parts:
+        assert p['index_valid_keys'].count('displacement') == 1
+        scaled = coord[p['index']].astype(np.float64) / 0.05
+        want = scaled - np.floor(scaled) - 0.5      # the grid's min cancels
+        np.testing.assert_allclose(p['displacement'], want, atol=1e-4)
+        assert p['displacement'].shape == p['coord'].shape
