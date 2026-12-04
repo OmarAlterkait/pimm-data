@@ -1,7 +1,7 @@
 # The doraemon LArTPC production in pimm-data
 
-The format dprod writes (edep-sim -> JAXTPC wire / pixel -> pysupera; spec:
-JAXTPC `experiments/doraemon_sizes/proposed/FORMAT_SPEC.md`). `JAXTPCDataset`
+The format dprod writes (edep-sim -> JAXTPC wire / pixel -> pysupera; JAXTPC's
+files: JAXTPC `docs/production/data-formats.md`, `format_version` 3). `JAXTPCDataset`
 reads exactly these files, as written; it reads no other layout.
 
 ```python
@@ -19,15 +19,16 @@ Runnable examples on that campaign: `examples/doraemon/`.
 ## Files
 
 ```
-<root>/edepsim/<bucket>/edepsim_<job>_step.h5                one per edep-sim job (200 events)
+<root>/edepsim/<bucket>/edepsim_j<job>-<job>_{step,mctruth}.h5  one per edep-sim job (200 events)
 <root>/jaxtpc_<ro>/<bucket>/jaxtpc_<ro>_<task>/{step_deposit,hits,sensor}/*.h5
 <root>/supera_<ro>/<bucket>/supera_<ro>_<task>/supera_<ro>_<task>.h5
 ```
 
 A task (`j000000-000004`) merges 5 edep-sim jobs (1,000 events); JAXTPC and
 pysupera write one file per task. The task's files pair by the task token
-(`_joint_index`); each event's steps are found by its campaign-unique
-`event_id` (`/dprod/events`) in the step files of the task's jobs.
+(`_joint_index`); each event's steps are entry `job_event` of the step file of
+its edep-sim job `job_id` (`/dprod/events`), checked against its campaign-unique
+`event_id`.
 `production_files(root, readout, tasks)` lists them; `JAXTPCDataset` calls it.
 A task missing a file or an event missing from a file raises
 (`allow_partial=True` reads what every modality has); an event whose step file
@@ -88,9 +89,12 @@ keypoint only when its instance has no other non-LE fragment.
 stays the share of the whole group's charge; `False` keeps every Geant4 step), `include_physics=False` (`coord`, `energy`,
 `track_id`, `volume_id`, `group`, `in_window`, `qs` only).
 
-Hits against the sensor (a group's hits are kept where its own share passes
-the hits threshold, the sensor where the sum of all groups passes the sensor
-threshold, so the two do not cover the same cells):
+Hits against the sensor: a sensor cell is kept where the sum of all groups
+passes the sensor threshold. Wire hits are a group's charge before the detector
+response, kept where it passes the hits threshold, so they do not cover the same
+cells as the sensor; pixel hits are kept only on sensor cells (an entry above the hits
+threshold, or the cell's largest), so every pixel sensor cell has a hit
+(JAXTPC `production/save.py:select_hits`).
 `hits_on_sensor_only=True` drops the hits on no sensor cell;
 `sensor_group=True` gives each sensor cell `group`, that of its
 largest-|charge| hit (-1: no hit), so `labels=` label sensor cells.

@@ -113,7 +113,7 @@ class ShardEventDataset(Dataset):
         """Build one joint cross-modality event index, injected into every
         reader so a global idx maps to the SAME physics event in all
         modalities (see :mod:`pimm_data._joint_index`). ``exclude``: readers
-        not paired by shard (JAXTPC's step, found by ``event_id``)."""
+        not paired by shard (JAXTPC's step, found by ``job_id`` / ``job_event``)."""
         self._n_events = build_joint_index(
             [(n, r) for n, r in self._readers_named() if n not in exclude],
             allow_partial=self._allow_partial,

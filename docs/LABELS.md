@@ -16,8 +16,10 @@ Reader: `JAXTPCLabelReader` (pysupera's label file, `layout='label'`). Labels:
   interaction. **pysupera is the reference: every label is pysupera's own
   answer, never one derived differently.** A point's labels are its group's.
 - **The sensor carries no labels.** It is the summed, thresholded readout; it
-  records no group, so there is nothing to join a label to. `labels=` with only
-  `sensor` is rejected.
+  records no group, so there is nothing to join a label to. `sensor_group=True`
+  gives each sensor cell the group of its largest-|charge| hit, and `labels=`
+  then labels the cells through it; without it, `labels=` with only `sensor` is
+  rejected.
 - Ownership differs by readout (pysupera runs per readout), so each readout has
   its own label file; the steps are shared.
 

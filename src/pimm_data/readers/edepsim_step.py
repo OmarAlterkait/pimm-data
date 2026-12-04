@@ -1,12 +1,12 @@
 """
-EdepSimStepReader — edep-sim's step files (``edepsim_<job>_step.h5``, one per
-edep-sim job).
+EdepSimStepReader — edep-sim's step files (``edepsim_j<job>-<job>_step.h5``,
+one per edep-sim job).
 
 Per entry, every Geant4 step of the event, flat:
 
 ``positions`` float32 (N, 3) mm    ``de`` MeV      ``dx`` mm
 ``theta``, ``phi``                 ``t`` ns        ``p`` MeV/c
-``track_id`` the Geant4 track
+``track_id`` the particle's row in the edep-sim mctruth file
 
 The readouts share them. A JAXTPC / pysupera task merges several jobs, and
 each of its entries names its edep-sim job and the entry in that job's file

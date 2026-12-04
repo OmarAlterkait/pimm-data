@@ -25,7 +25,7 @@ pip install "pimm-data @ git+https://github.com/OmarAlterkait/pimm-data@<rev>"  
 ```
 
 Dependencies: `numpy`, `h5py`, `hdf5plugin`, `scipy`, `torch>=2.5`. Optional:
-`SharedArray` (`cache=True`), `jax` (`dense_ops_jax`). Consumers should pin a
+`SharedArray` (`pimm_data.utils.cache`), `jax` (`dense_ops_jax`). Consumers should pin a
 revision: the API still changes between minor versions.
 
 ### Load a JAXTPC dataset
@@ -165,13 +165,13 @@ and on each entry; the joint index checks it across modalities.
 
 ```
 data_root/
-  edepsim/<bucket>/edepsim_<job>_step.h5                       one per edep-sim job
+  edepsim/<bucket>/edepsim_j<job>-<job>_step.h5                one per edep-sim job
   jaxtpc_<ro>/<bucket>/jaxtpc_<ro>_<task>/{step_deposit,hits,sensor}/*.h5
   supera_<ro>/<bucket>/supera_<ro>_<task>/supera_<ro>_<task>.h5
 ```
 
-A task's files pair by the task token; each event's steps are found by its
-`event_id` in the step files of the task's jobs.
+A task's files pair by the task token; each event's steps are entry
+`job_event` of the step file of its job `job_id`, checked against its `event_id`.
 
 **LUCiD** (`dataset_name='wc'`):
 
@@ -203,8 +203,8 @@ physics `(file, event_num)` in every loaded modality. The index is the
 from one modality (a production gap, a corrupt/dangling shard, or filtered out
 by `min_segments`) is dropped from **all** loaded modalities to
 keep them aligned — never silently misaligned. Shards pair by identity — the
-run and the trailing filename tag (`sim_step_0054.h5` ↔ `sim_hits_0054.h5`) —
-not by glob position.
+dprod task token (`j000000-000004`), else the trailing filename tag
+(`wc_step_0054.h5` ↔ `wc_hits_0054.h5`) — not by glob position.
 
 Missing or partial data **raises** by default: a shard missing from one
 modality, a shard that does not open, or an event present in some modalities
@@ -259,7 +259,7 @@ or `'pixel'` (coord `(M, 3)`).
 data['step'] = {                  # every Geant4 step (edep-sim)
     'coord':     (N, 3) float32,  # mm
     'energy':    (N, 1) float32,  # MeV
-    'track_id':  (N, 1) int32,    # Geant4 track
+    'track_id':  (N, 1) int32,    # the particle's row in the edep-sim mctruth file
     'volume_id': (N, 1) int32,    # -1: in no volume
     'group':     (N,) int32,      # ref -> group (-1: no group)
     'in_window': (N, 1) int32,    # reaches a plane inside the readout window
@@ -278,7 +278,7 @@ data['sensor'] = {
     'plane_id':     (M, 1) int32,
     'planes':       [str, ...],        # plane labels in plane_id order
     'readout_type': 'wire' | 'pixel',
-    'raw': {plane_label: {...}},       # per-plane arrays before merge (wire)
+    'raw': {plane_label: {...}},       # per-plane arrays before merge
     'name': str,
     # wire only — the dense-path COO (role 'raw', never subsampled):
     'wire': (M,) int32, 'time': (M,) int32, 'value': (M,) float32,
@@ -592,10 +592,10 @@ See `scripts/` for the diagnostic tools that produced these numbers.
 ### Profiling and benchmarking
 
 Scripts under `scripts/` cover loader performance from complementary
-angles. All three profilers take `--dataset {lucid,jaxtpc}` (default
+angles. Both profilers take `--dataset {lucid,jaxtpc}` (default
 `lucid`) plus `--data-root`/`--split`, so they run against either the
-LUCiD (`wc_*`) or JAXTPC (`sim_*`) v3 datasets via one code path
-(shared specs in `scripts/_profile_common.py`).
+LUCiD (`wc_*`) v3 dataset or a doraemon campaign's `data/` (`--split` a task
+pattern) via one code path (shared specs in `scripts/_profile_common.py`).
 
 * **`benchmark_loader.py`** — sweep `(num_workers, batch_size, prefetch)`
   on real data and emit latency / throughput plots (shaded IQR bands).
@@ -606,16 +606,8 @@ LUCiD (`wc_*`) or JAXTPC (`sim_*`) v3 datasets via one code path
 * **`profile_loader.py`** — per-stage breakdown of `__getitem__`
   (raw h5py I/O vs reader wrappers vs dataset assembly vs `Collect`),
   plus a cProfile hotspot dump.
-* **`profile_scaling.py`** — isolates whether the loader ceiling is
-  filesystem bandwidth or PyTorch DataLoader IPC by comparing raw
-  `multiprocessing.Pool`, `ThreadPoolExecutor`, and same-shard
-  contention scaling.
 * **`transcode_codec.py`** — re-encode production HDF5 between codecs
   (gzip → blosc/zstd/lz4) to compare file size and read speed.
-
-(`examples/bench_dense.py` timed the old `Densify`→`AddNoise`→`Digitize` tail;
-`AddNoise`/`Digitize` moved to helix with the forward model, so it no longer
-runs.)
 
 **Codec finding:** JAXTPC loading is bound by gzip **decompression**
 (CPU/GIL-serial — scales with worker *processes*, not threads), not
@@ -650,8 +642,6 @@ batch['step_offset']         # tensor([N0, N0+N1, ...])  (B,), no leading 0
 2. **Load only needed modalities** — `hits` is heaviest (~90 MB/event).
 3. **End transforms with `Collect`** — enables zero-copy IPC.
 4. **`GridSample` early** — downsample before expensive transforms.
-5. **`cache=True`** with `SharedArray` installed eliminates HDF5
-   decompression after the first epoch.
 
 ---
 
@@ -766,7 +756,7 @@ src/pimm_data/
     _resolve.py        JAXTPC label resolution (label tables -> per-point labels)
     _keypoints.py      pysupera's keypoints in 3D
     _roles.py          per-part roles + role-driven batching primitives
-    transform.py       Compose, TRANSFORMS, Collect, Apply, MultiCrop, ...
+    transform.py       Compose, TRANSFORMS, Collect, GridSample, Voxelize, ...
     detector_transforms.py  Apply, MultiCrop, AggregateSensorHits,
                             SetupGraph/BuildNexus/Align, RemapSegment
     batch_ops.py       to_batched_coords, split_event (boundary helpers)
@@ -822,10 +812,10 @@ The canonical real LUCiD-format dataset at SLAC is the WAND SK-like sample —
 Each `config_NNNNNN/` is a v3 root with `sensor/`, `hits/`, `labl/`, and the 3D
 segments under **`edep/`** (`wc_edep_*.h5`). The LUCiD `sensor`/`hits` recipes
 point `LUCID_DATA_ROOT` straight at one config. The LUCiD **`step`** modality
-globs `step/wc_step_*`, which WAND does not ship — run
-`scripts/make_wand_step_mirror.sh` to build a symlink view exposing `edep` as
-`step/wc_step_*` (`/sdf/data/neutrino/omara/wand_sk_like_step/config_NNNNNN`),
-then point `step`/recon recipes there. (Per-config shard counts are regenerated
+globs `step/wc_step_*`, which WAND does not ship — a symlink view exposing
+`edep` as `step/wc_step_*` is at
+`/sdf/data/neutrino/omara/wand_sk_like_step/config_NNNNNN` (the script that
+built it is not in this repo); point `step`/recon recipes there. (Per-config shard counts are regenerated
 over time, so they are not pinned here.)
 
 A parallel sweep across all 18 configs is available:
