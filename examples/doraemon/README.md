@@ -84,7 +84,8 @@ pysupera's target (`DORAEMON_ROOT`, `DORAEMON_READOUT`).
 | `particle` | pysupera's particles (ids = rows) | `pdg`, `is_primary`, `momentum_*`, `fragment`, `instance`, `fragment_instance`, `parent`, `ancestor`, `interaction`, first / last points, `track_id`, `parent_track_id` |
 | `interaction` | interactions | `vertex`, `reaction`, ... |
 
-`in_window_only=True` keeps only the steps that reach a plane inside the window;
+Only the steps that reach a plane inside the window are loaded (`in_window_only=False`
+loads every Geant4 step);
 `volume=N` one volume's steps and planes.
 
 ## Labels

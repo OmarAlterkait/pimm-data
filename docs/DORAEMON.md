@@ -83,9 +83,9 @@ keypoint only when its instance has no other non-LE fragment.
 
 ## Options
 
-`volume=N` (one volume's steps, planes and groups), `in_window_only=True` (only
-the steps that reach a plane of this readout inside its window; `qs` stays the
-share of the whole group's charge), `include_physics=False` (`coord`, `energy`,
+`volume=N` (one volume's steps, planes and groups), `in_window_only` (default
+`True`: only the steps that reach a plane of this readout inside its window; `qs`
+stays the share of the whole group's charge; `False` keeps every Geant4 step), `include_physics=False` (`coord`, `energy`,
 `track_id`, `volume_id`, `group`, `in_window`, `qs` only).
 
 Hits against the sensor (a group's hits are kept where its own share passes

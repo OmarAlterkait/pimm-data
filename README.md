@@ -672,7 +672,7 @@ batch['step_offset']         # tensor([N0, N0+N1, ...])  (B,), no leading 0
 | `keypoints` | tuple/str/None | `None` | pysupera's keypoints in 3D (`'all'`, `'particle'`, `'fragment'`, kinds) |
 | `le_is_stuff` | bool | `True` | Low-energy scatters keep their class, get no fragment/particle instance |
 | `momentum` | str | `'start'` | `momentum` key: `|p|` at creation or first visible step (`'first'`) |
-| `in_window_only` | bool | `False` | Keep only the steps that reach a plane inside the readout window |
+| `in_window_only` | bool | `True` | Keep only the steps that reach a plane inside the readout window; `False` keeps every Geant4 step |
 | `include_physics` | bool | `True` | Load dx, theta, phi, p, t0_us, charge, photons |
 | `transform` | list/None | `None` | List of transform dicts (NOT a Compose object) |
 | `max_len` | int | `-1` | Cap on event count (`-1` = no cap) |
