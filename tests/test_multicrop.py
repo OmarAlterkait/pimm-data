@@ -65,3 +65,50 @@ def test_global_shared_transform_runs_once():
     out = mc(_event(seed=0))
     assert 'global' in out and 'local' in out
     assert 'offset' in out['global'] and out['global']['coord'].shape[0] > 0
+
+
+def _views(b, part, n, e):
+    """Rows of each of event e's n views: a list of (rows, D) tensors."""
+    off = b[f'{part}_offset']
+    ends = off[e * n:(e + 1) * n].tolist()
+    starts = [int(off[e * n - 1]) if e else 0] + ends[:-1]
+    return [b[f'{part}_coord'][s:t] for s, t in zip(starts, ends)]
+
+
+def test_mix3d_pairs_events_not_views():
+    """Mix3D on MultiCrop parts: event k of the mixed batch is events 2k and
+    2k+1, each of its n views the two events' view j; an odd last event stays
+    alone. The batch keeps n views per event, and split_event agrees."""
+    from pimm_data import Mix3D, split_event
+    import torch
+    np.random.seed(0)
+    pipe = _pipe(gnum=2, lnum=3)
+    b = collate_fn([pipe(_event(n=40 + 7 * s, seed=s)) for s in range(5)])
+    mixed = Mix3D(prob=1.0)(dict(b))
+    for part, n in (('global', 2), ('local', 3)):
+        assert mixed['_roles'][f'{part}_offset'] == ('views', n)
+        assert mixed[f'{part}_offset'].shape == (3 * n,)       # pairs (0,1) (2,3) (4)
+        assert int(mixed[f'{part}_offset'][-1]) == b[f'{part}_coord'].shape[0]
+        for k, evs in enumerate(([0, 1], [2, 3], [4])):
+            got = _views(mixed, part, n, k)
+            want = [torch.cat([_views(b, part, n, e)[j] for e in evs]) for j in range(n)]
+            for g, w in zip(got, want):
+                assert torch.equal(g, w)
+            one = split_event(mixed, k)
+            assert len(one[f'{part}_offset']) == n
+            assert torch.equal(one[f'{part}_coord'], torch.cat(got))
+        # feat moves with coord
+        assert torch.equal(mixed[f'{part}_feat'][:, :3], mixed[f'{part}_coord'])
+
+
+def test_mix3d_refuses_an_edge_into_a_view_part():
+    import pytest
+    from pimm_data import Mix3D
+    import torch
+    np.random.seed(0)
+    s = [_pipe()(_event(seed=i)) for i in range(2)]
+    for x in s:
+        x['global_edge_index'] = torch.zeros(2, 0, dtype=torch.long)
+        x['_roles']['global_edge_index'] = ('edge', 'self')
+    with pytest.raises(ValueError, match="views"):
+        Mix3D(prob=1.0)(collate_fn(s))

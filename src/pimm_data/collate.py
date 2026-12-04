@@ -92,15 +92,22 @@ def collate_with_roles(samples):
 def mix_pairs(batch):
     """Mix3D on a role-collated batch: events ``2i`` and ``2i+1`` become one.
 
-    Merging events is offset bookkeeping only: every ``*_offset`` (each part's
-    and each second row-space's) keeps the end of every pair. It needs nothing
-    from key names, so it holds for any keys a pipeline collects — what makes
-    it correct is the roles. Ids that must stay apart across events are
-    ``('label', …)`` (compacted, batch-unique) or ``('ref', part)`` (shifted to
-    the batch's rows) after collate, so a merged pair never shares one. A
-    ``point``-role column is per-event by contract: an id carried that way
-    would collide, so declare its role in ``Collect``. An event-level tensor
-    (one row per event) has no meaning for a merged pair and is refused.
+    Merging events is offset bookkeeping: every ``*_offset`` (each part's
+    and each second row-space's) keeps the end of every pair (an odd last
+    event stays alone). It needs nothing from key names, so it holds for any
+    keys a pipeline collects — what makes it correct is the roles. Ids that
+    must stay apart across events are ``('label', …)`` (compacted,
+    batch-unique) or ``('ref', part)`` (shifted to the batch's rows) after
+    collate, so a merged pair never shares one. A ``point``-role column is
+    per-event by contract: an id carried that way would collide, so declare
+    its role in ``Collect``. An event-level tensor (one row per event) has no
+    meaning for a merged pair and is refused.
+
+    A part with ``n`` views per event (offset role ``('views', n)``,
+    MultiCrop) pairs EVENTS, not offset entries: view ``j`` of the merged
+    event is view ``j`` of event ``2i`` followed by view ``j`` of ``2i+1``,
+    so the part's rows are reordered and it keeps ``n`` views per event. An
+    edge or ref into such a part would need reindexing and is refused.
     """
     roles = batch.get('_roles', {})
     events = [k for k, r in roles.items() if k in batch
@@ -109,11 +116,46 @@ def mix_pairs(batch):
     if events:
         raise ValueError(f"mix: event-level keys {events} cannot follow two "
                          f"events merged into one; drop them or the Mix3D.")
+    keys = [k for k in batch if k != '_roles']
+    parts = _roles.parts_from_keys(keys, roles)
+    sub = _roles.subspace_offset_keys(keys, roles)
+    owner = lambda key: _roles.part_of(key, parts) or ('' if '' in parts else None)
     out = dict(batch)
     for k, v in batch.items():
-        if (k == 'offset' or k.endswith('_offset')) \
-                and isinstance(v, torch.Tensor) and len(v) > 1:
-            out[k] = torch.cat([v[1:-1:2], v[-1:]])
+        if not ((k == 'offset' or k.endswith('_offset'))
+                and isinstance(v, torch.Tensor)):
+            continue
+        n = _roles.views(roles.get(k))
+        if n == 1:
+            if len(v) > 1:
+                out[k] = torch.cat([v[1:-1:2], v[-1:]])
+            continue
+        part = '' if k == 'offset' else k[:-len('_offset')]
+        for kk, r in roles.items():
+            kind = _roles.role_kind(r) if r is not None else None
+            if (kind == 'edge' and (owner(kk) == part if r[1] == 'self'
+                                    else part in r[1])) \
+                    or (kind == 'ref' and r[1] == part):
+                raise ValueError(f"mix: {kk!r} indexes the rows of {part!r}, "
+                                 f"whose views mix3d reorders; drop one of them.")
+        counts = v.diff(prepend=v.new_zeros(1)).reshape(-1, n)
+        starts = (v - v.diff(prepend=v.new_zeros(1))).reshape(-1, n)
+        order, merged = [], []
+        for a in range(0, counts.shape[0], 2):
+            evs = range(a, min(a + 2, counts.shape[0]))
+            for j in range(n):
+                order += [torch.arange(int(starts[e, j]), int(starts[e, j] + counts[e, j]),
+                                       device=v.device) for e in evs]
+                merged.append(sum(int(counts[e, j]) for e in evs))
+        perm = torch.cat(order) if order else v.new_zeros(0)
+        out[k] = torch.cumsum(v.new_tensor(merged), dim=0).to(v.dtype)
+        for kk in keys:
+            if kk == k or kk in sub or kk.endswith('_offset') or owner(kk) != part \
+                    or _roles.row_space(roles.get(kk)) is not None:
+                continue
+            x = batch[kk]
+            if isinstance(x, torch.Tensor) and x.ndim and x.shape[0] == int(v[-1]):
+                out[kk] = x[perm.to(x.device)]
     return out
 
 
