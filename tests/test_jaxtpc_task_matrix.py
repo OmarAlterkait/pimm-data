@@ -68,7 +68,6 @@ def test_matrix(jaxtpc_data_root, mods, labels):
     (dict(modalities=('step',), momentum='first'), 'needs labels='),
     (dict(modalities=('step',), labels='momentum', momentum='end'), 'momentum'),
     (dict(modalities=('step',), readout='both'), 'readout='),
-    (dict(modalities=('hits',), in_window_only=True), 'in_window_only'),
     (dict(modalities=('step',), tasks='j999999-*'), 'no'),
 ])
 def test_rejected(jaxtpc_data_root, kw, match):

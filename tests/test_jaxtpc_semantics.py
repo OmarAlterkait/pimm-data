@@ -23,7 +23,7 @@ def test_group_refs_without_labels(jaxtpc_data_root):
     """step + hits alone: every step and hit entry references a group row of
     its own volume (or -1: a step in no volume), and qs splits each group's
     charge."""
-    d = make_ds(jaxtpc_data_root, ('step', 'hits')).get_data(0)
+    d = make_ds(jaxtpc_data_root, ('step', 'hits'), in_window_only=False).get_data(0)
     n_groups = len(d['group']['volume'])
     for on in ('step', 'hits'):
         ref = d[on]['group']
@@ -42,7 +42,7 @@ def test_groups_are_the_files_group_ids(jaxtpc_data_root):
     """step.group = step_deposit's group runs over its step rows, hits.group =
     the 1-based group_ids - 1; both offset by the groups of the volumes
     before them."""
-    ds = make_ds(jaxtpc_data_root, ('step', 'hits'))
+    ds = make_ds(jaxtpc_data_root, ('step', 'hits'), in_window_only=False)
     d = ds.get_data(0)
     sd_path = ds.step_deposit_reader.h5_files[0]
     with h5py.File(sd_path, 'r') as f:
@@ -118,8 +118,8 @@ def test_volume_filter_shrinks_everything(jaxtpc_data_root):
 
 
 def test_in_window_only_keeps_the_in_window_steps(jaxtpc_data_root):
-    a = make_ds(jaxtpc_data_root, ('step',)).get_data(0)['step']
-    b = make_ds(jaxtpc_data_root, ('step',), in_window_only=True).get_data(0)['step']
+    a = make_ds(jaxtpc_data_root, ('step',), in_window_only=False).get_data(0)['step']
+    b = make_ds(jaxtpc_data_root, ('step',)).get_data(0)['step']   # the default
     keep = a['in_window'].ravel() == 1
     assert 0 < keep.sum() < len(keep)
     np.testing.assert_array_equal(b['coord'], a['coord'][keep])
