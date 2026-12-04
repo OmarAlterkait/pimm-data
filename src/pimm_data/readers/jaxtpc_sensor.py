@@ -49,8 +49,13 @@ class JAXTPCSensorReader(ShardReaderBase):
             cfg = f['config']
             self.num_time_steps = int(num_time_steps if num_time_steps is not None
                                       else cfg.attrs['num_time_steps'])
+            # wire: digitized (raw ADC, pedestal per plane) iff config has
+            # pedestals; otherwise values are the float signal
+            self.digitized = readout == 'wire' and 'pedestals' in cfg
             if readout == 'wire':
-                for name, out in (('num_wires', nw), ('pedestals', ped)):
+                names = (('num_wires', nw),) + (
+                    (('pedestals', ped),) if self.digitized else ())
+                for name, out in names:
                     for v, row in enumerate(cfg[name][()]):
                         for p, n in zip(WIRE_PLANES, row):
                             out[f'volume_{v}_{p}'] = int(n)
@@ -81,7 +86,7 @@ class JAXTPCSensorReader(ShardReaderBase):
                 if len(d['value']) != int(g.attrs['n_pixels']):
                     raise ValueError(f"{g.name}: {len(d['value'])} values, "
                                      f"n_pixels {int(g.attrs['n_pixels'])}")
-                if self.readout_type == 'wire':
+                if self.digitized:
                     d['value'] -= int(g.attrs['pedestal'])
                 out[label] = d
         return out

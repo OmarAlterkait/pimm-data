@@ -38,20 +38,36 @@ def is_event_key(key):
 
 
 def _dprod_table(f):
-    """``/dprod/events`` columns (``event_id``, ``job_id``, ``job_event``)
-    when they list exactly the file's entries (its first and last entry
-    exist, the one after does not), else None."""
+    """``/dprod/events`` (``event_id``, ``job_id``, ``job_event``) and the
+    entry number of each row, or None without it.
+
+    The rows must be in entry order (``order='file'``): row k is the k-th
+    entry. A file whose entries have no gap (``entry_0`` .. ``entry_{n-1}``)
+    is read without listing its keys; one with a gap (an event JAXTPC
+    skipped) lists them, and its entry count must equal the rows."""
     try:
         ev = f['dprod']['events']
         table = {c: ev[c][()].astype(np.int64) for c in ('event_id', 'job_id',
                                                          'job_event')}
     except KeyError:
         return None
+    order = ev.attrs.get('order', b'')
+    order = order.decode() if isinstance(order, bytes) else str(order)
+    if order != 'file':
+        raise ValueError(f"{f.filename}: /dprod/events order={order!r}; its "
+                         "rows must be the entries in order (order='file')")
     n = len(table['event_id'])
-    if n and f'entry_{0:06d}' in f and f'entry_{n - 1:06d}' in f \
-            and f'entry_{n:06d}' not in f:
+    if n == 0 or (f'entry_{n - 1:06d}' in f and f'entry_{n:06d}' not in f):
+        table['entries'] = np.arange(n, dtype=np.int64)
         return table
-    return None
+    entries = np.array(sorted(event_number(k) for k in f.keys()
+                              if k.startswith('entry_') and is_event_key(k)),
+                       dtype=np.int64)
+    if len(entries) != n:
+        raise ValueError(f"{f.filename}: {len(entries)} entries, "
+                         f"/dprod/events has {n} rows")
+    table['entries'] = entries
+    return table
 
 
 def _dprod_event_ids(f, present, prefix):
@@ -95,10 +111,14 @@ def read_shard_meta(path):
         config_attrs = dict(cfg.attrs) if cfg is not None else {}
         table = _dprod_table(f)
         if table is not None:
-            # dprod: /dprod/events row k is entry_k, and a job writes every
-            # event or fails, so no gaps; listing the keys (~70 ms per cold
-            # file at 1000 entries) is not needed
-            present = np.arange(len(table['event_id']), dtype=np.int64)
+            # dprod: /dprod/events row k is the k-th entry; per event number
+            # (-1 where an entry is missing)
+            present = table.pop('entries')
+            size = int(present[-1]) + 1 if len(present) else 0
+            for c in ('event_id', 'job_id', 'job_event'):
+                a = np.full(size, -1, np.int64)
+                a[present] = table[c]
+                table[c] = a
             prefix, event_ids = 'entry_', table['event_id']
         else:
             keys = [k for k in f.keys() if is_event_key(k)]

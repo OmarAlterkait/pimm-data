@@ -109,8 +109,11 @@ def build_joint_index(named_readers, *, allow_partial=False,
     bad = {n: [r.h5_files[i] for i in getattr(r, 'unreadable', ())]
            for n, r in named_readers}
     if any(bad.values()):
+        why = next(getattr(r, 'unreadable_why', {}).get(i)
+                   for n, r in named_readers for i in getattr(r, 'unreadable', ()))
         _complain(f"{source_label}: shards that do not open: "
-                  f"{ {n: b for n, b in bad.items() if b} }.", allow_partial)
+                  f"{ {n: b for n, b in bad.items() if b} } (first: {why}).",
+                  allow_partial)
 
     # Shards align by identity (tag), not glob position — a missing
     # middle shard in one modality must drop that shard everywhere, never

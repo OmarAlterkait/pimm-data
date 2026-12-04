@@ -88,6 +88,7 @@ class ShardReaderBase:
         unless ``allow_partial``)."""
         self.cumulative_lengths = []
         self.indices, self.present, self.unreadable = [], [], []
+        self.unreadable_why = {}
         for i, h5_path in enumerate(self.h5_files):
             try:
                 present = read_shard_meta(h5_path)["present_events"]
@@ -101,6 +102,7 @@ class ShardReaderBase:
                 log.warning("Error processing %s: %s", h5_path, e)
                 present = index = np.array([], dtype=np.int64)
                 self.unreadable.append(i)
+                self.unreadable_why[i] = f"{type(e).__name__}: {e}"
             self.cumulative_lengths.append(len(index))
             self.indices.append(index)
             self.present.append(present)

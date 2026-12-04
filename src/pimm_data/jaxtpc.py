@@ -442,7 +442,8 @@ class JAXTPCDataset(ShardEventDataset):
             r = self.sensor_reader
             sub['shape'] = {p: (r.n_wires_per_plane[p], r.num_time_steps)
                             for p in planes}
-            sub['pedestal'] = {p: r.pedestal_per_plane[p] for p in planes}
+            sub['pedestal'] = {p: r.pedestal_per_plane[p] for p in planes
+                               if p in r.pedestal_per_plane}   # digitized
             sub['wire'] = coord[:, 0].astype(np.int32)
             sub['time'] = coord[:, 1].astype(np.int32)
             sub['value'] = energy[:, 0].copy()

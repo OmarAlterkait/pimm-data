@@ -434,3 +434,62 @@ def test_sensor_group(sample, tmp_path):
     assert n_none > 0                   # the fixture's extra cells have no hit
     with pytest.raises(ValueError, match='sensor_group'):
         JAXTPCDataset(copy, ro, modalities=('hits',), sensor_group=True)
+
+
+def test_wire_without_digitization(tmp_path):
+    """Undigitized wire: float values, no pedestal; read as they are, and
+    equal to the digitized file's pedestal-subtracted values."""
+    from pimm_data.testing import make_production_sample
+    a = make_production_sample(str(tmp_path / 'd'), 'wire', n_events=2, n_tasks=1)
+    b = make_production_sample(str(tmp_path / 'u'), 'wire', n_events=2, n_tasks=1,
+                               digitized=False)
+    da = JAXTPCDataset(a, 'wire', modalities=('sensor',))
+    db = JAXTPCDataset(b, 'wire', modalities=('sensor',))
+    for i in range(len(da)):
+        x, y = da.get_data(i)['sensor'], db.get_data(i)['sensor']
+        np.testing.assert_array_equal(x['coord'], y['coord'])
+        np.testing.assert_array_equal(x['energy'], y['energy'])
+        assert y['pedestal'] == {}
+
+
+def _drop_entry(f, k):
+    """Remove entry k and its /dprod/events row, renumbering nothing: what a
+    file holds when JAXTPC skipped that event."""
+    del f[f'entry_{k:06d}']
+    ev = f['dprod/events']
+    for c in ('event_id', 'job_id', 'job_event'):
+        a = np.delete(ev[c][()], k)
+        del ev[c]
+        ev[c] = a
+
+
+def test_entry_gap(sample, tmp_path):
+    """A skipped event leaves a gap in the entry numbers: the others are
+    read with their own ids, the skipped one is absent."""
+    ro, data = sample
+    copy = _copy(data, tmp_path)
+    pf = production_files(copy, ro)
+    task0 = production_task(0, MERGE)
+    for m in ('sensor', 'hits', 'step_deposit', 'label'):
+        for path in pf[m]:
+            if task0 in path:
+                with h5py.File(path, 'r+') as f:
+                    _drop_entry(f, 1)
+    ref = JAXTPCDataset(data, ro, modalities=('step', 'hits', 'sensor'),
+                        labels='all', tasks=task0)
+    ds = JAXTPCDataset(copy, ro, modalities=('step', 'hits', 'sensor'),
+                       labels='all', tasks=task0)
+    assert len(ds) == len(ref) - 1
+    for i, j in zip(range(len(ds)), [0] + list(range(2, len(ref)))):
+        x, y = ds.get_data(i), ref.get_data(j)
+        for part in ('step', 'hits', 'sensor'):
+            np.testing.assert_array_equal(x[part]['coord'], y[part]['coord'])
+
+
+def test_dprod_events_must_be_in_entry_order(sample, tmp_path):
+    ro, data = sample
+    copy = _copy(data, tmp_path)
+    with h5py.File(production_files(copy, ro)['hits'][0], 'r+') as f:
+        f['dprod/events'].attrs['order'] = 'sorted'
+    with pytest.raises(ValueError, match="order='file'"):
+        JAXTPCDataset(copy, ro, modalities=('hits',))
