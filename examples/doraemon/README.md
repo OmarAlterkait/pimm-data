@@ -163,6 +163,11 @@ sensor nor label it.
   (pysupera puts LE fragments inside non-LE particles) but its points are pid
   `le`, so one particle carries two pid classes. The default (`True`) makes
   them stuff (-1).
+- **Empty volumes.** 19 of 100,000 events have a volume with no hit and no
+  sensor cell (no charge there arrives inside the readout window). With
+  `volume=N` they give a sample with no row (kept, not skipped). Their sensor
+  planes were written as empty groups and rewritten to zero-length datasets
+  (2026-12-03); pimm-data reads only the latter.
 - **Pixel hits charge** is in electron/us (mean induced current over a 0.5 us
   tick), wire in electrons.
 
