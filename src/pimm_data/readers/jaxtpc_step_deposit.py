@@ -44,6 +44,15 @@ class JAXTPCStepDepositReader(ShardReaderBase):
         self.volume = volume
         self._init_shards()
 
+    def group_counts(self, idx):
+        """``{volume: number of groups}`` of an event, from ``group_runs``
+        alone (the authority on a volume's groups, hits or not)."""
+        f, event_key = self._locate_event(idx)
+        return {int(vk[len('volume_'):]): len(vg['group_runs'])
+                for vk, vg in f[event_key].items()
+                if vk.startswith('volume_') and (
+                    self.volume is None or vk == f'volume_{self.volume}')}
+
     def read_event(self, idx):
         f, event_key = self._locate_event(idx)
         out = {}
@@ -56,6 +65,9 @@ class JAXTPCStepDepositReader(ShardReaderBase):
             rows = np.cumsum(vg['step_index'][()].astype(np.int64))
             runs = vg['group_runs'][()].astype(np.int64)
             n = len(rows)
+            if n != int(vg.attrs['n_steps']):
+                raise ValueError(f'{vg.name}: {n} steps, n_steps '
+                                 f'{int(vg.attrs["n_steps"])}')
             if int(runs.sum()) != n:
                 raise ValueError(f'{vg.name}: group_runs cover {int(runs.sum())} '
                                  f'rows, the volume has {n}')
