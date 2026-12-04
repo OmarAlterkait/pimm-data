@@ -21,9 +21,10 @@ def collate_with_roles(samples):
     edge -> concat+shift; label -> compact+distinct-renumber; instance -> concat
     (its ``*_inst_offset`` cumsums); event / unprefixed -> stack/list. ``_roles``
     is carried through (post-collate consumers need it). ``offset`` stays ``(B,)``
-    no-leading-0.
+    no-leading-0 — ``(B*n,)`` for a part with ``n`` offset entries per sample
+    (MultiCrop views), which collate records as ``_roles[key] = ('views', n)``.
     """
-    roles = samples[0].get('_roles', {})
+    roles = dict(samples[0].get('_roles', {}))
     keys = [k for k in samples[0] if k != '_roles']
     parts = _roles.parts_from_keys(keys, roles)
     col = lambda key: [s[key] for s in samples]
@@ -48,7 +49,14 @@ def collate_with_roles(samples):
             continue
         spec = roles.get(key)
         if key == 'offset' or key.endswith('_offset'):
-            out[key] = _roles.cat_offset(col(key)); continue
+            out[key] = _roles.cat_offset(col(key))
+            # a part packing n crops per event (MultiCrop) has n offset
+            # entries per event; the batch's B*n entries no longer say which
+            # are whose, so the count rides in _roles for split_event
+            n = {int(torch.as_tensor(o).numel()) for o in col(key)}
+            if spec is None and len(n) == 1 and min(n) > 1:
+                roles[key] = ('views', min(n))
+            continue
         kind = _roles.role_kind(spec) if spec is not None else None
         if kind == _roles.EVENT:
             out[key] = _roles.stack_event(col(key))

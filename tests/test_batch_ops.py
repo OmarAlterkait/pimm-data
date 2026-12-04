@@ -30,8 +30,8 @@ def test_split_event_rebases_edges_and_slices():
     assert ev1['step_coord'].shape[0] == 2                  # only event1's 2 points
     assert ev1['step_offset'].tolist() == [2]               # single-event offset
     assert ev1['step_edge_index'].tolist() == [[0], [1]]    # rebased back to 0
-    assert ev1['target'].tolist() == [2.0]                  # event1's target
-    assert ev1['name'] == 'b'                               # event1's name
+    assert ev1['target'].tolist() == [[2.0]]                # event1's target, batch of one
+    assert ev1['name'] == ['b']                             # event1's name, batch of one
     assert ev1['_roles']['step_edge_index'] == ('edge', 'self')
 
 
@@ -40,7 +40,7 @@ def test_split_event_zeroth():
     ev0 = split_event(b, 0)
     assert ev0['step_coord'].shape[0] == 3
     assert ev0['step_edge_index'].tolist() == [[0, 1], [1, 2]]   # unchanged (base 0)
-    assert ev0['name'] == 'a'
+    assert ev0['name'] == ['a']
 
 
 def test_split_event_cross_store():
