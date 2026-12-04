@@ -142,6 +142,17 @@ def _negate_axis(points, dim):
 _ROT_AXIS_DIM = {"x": 0, "y": 1, "z": 2}
 
 
+def _like(new, ref):
+    """``new`` in the floating dtype of ``ref``. Float math against a float64
+    constant (a rotation matrix, ``log10(min_val)``, list clip bounds)
+    promotes a float32 array to float64; with ``p < 1`` the batch then mixes
+    dtypes and ``torch.cat`` silently promotes all of it."""
+    dt = np.asarray(ref).dtype
+    if np.issubdtype(dt, np.floating):
+        return np.asarray(new).astype(dt, copy=False)
+    return new
+
+
 def _rotation_matrix(axis, angle):
     """3×3 rotation about a principal ``axis`` (radians)."""
     c, s = np.cos(angle), np.sin(angle)
@@ -171,12 +182,13 @@ def _rotate_about_center(data_dict, rot_t, center=None):
         if center is None:
             center = _bbox_center(data_dict["coord"])
         center = np.asarray(center)
-        data_dict["coord"] = (data_dict["coord"] - center) @ rot_t.T + center
+        coord = data_dict["coord"]
+        data_dict["coord"] = _like((coord - center) @ rot_t.T + center, coord)
         _apply_to_v3_vertex(
             data_dict, lambda v: (v - center) @ rot_t.T + center,
             linear=lambda d: d @ rot_t.T)
     if "normal" in data_dict:
-        data_dict["normal"] = data_dict["normal"] @ rot_t.T
+        data_dict["normal"] = _like(data_dict["normal"] @ rot_t.T, data_dict["normal"])
     return data_dict
 
 
@@ -548,11 +560,11 @@ class LogTransform(object):
     def __call__(self, data_dict):
         for k in self.keys:
             if k in data_dict.keys():
-                data_dict[k] = (
+                data_dict[k] = _like(
                     self.log_transform(data_dict[k])
                     if self.log
-                    else self.linear_transform(data_dict[k])
-                )
+                    else self.linear_transform(data_dict[k]),
+                    data_dict[k])
             else:
                 raise ValueError(f"Key {k} not found in data_dict")
         return data_dict
@@ -753,11 +765,11 @@ class PointClip(object):
 
     def __call__(self, data_dict):
         if "coord" in data_dict.keys():
-            data_dict["coord"] = np.clip(
+            data_dict["coord"] = _like(np.clip(
                 data_dict["coord"],
                 a_min=self.point_cloud_range[:3],
                 a_max=self.point_cloud_range[3:],
-            )
+            ), data_dict["coord"])
         return data_dict
 
 
@@ -925,11 +937,11 @@ class SetRandomValue(object):
     def __call__(self, data_dict):
         for k in self.keys:
             if k in data_dict.keys():
-                data_dict[k] = np.clip(
+                data_dict[k] = _like(np.clip(
                     np.random.randn(*data_dict[k].shape) * self.sigma,
                     -self.clip,
                     self.clip,
-                )
+                ), data_dict[k])
             else:
                 raise ValueError(f"Key {k} not found in data_dict")
         return data_dict
@@ -949,7 +961,8 @@ class ClipGaussianJitter(object):
             jitter = np.random.multivariate_normal(
                 self.mean, self.cov, data_dict["coord"].shape[0]
             )
-            jitter = self.scalar * np.clip(jitter / 1.96, -1, 1)
+            jitter = _like(self.scalar * np.clip(jitter / 1.96, -1, 1),
+                           data_dict["coord"])
             data_dict["coord"] += jitter
             if self.store_jitter:
                 data_dict["jitter"] = jitter
@@ -965,7 +978,8 @@ class EnergeticTranslation(object):
     def __call__(self, data_dict):
         if "energy" in data_dict.keys() and np.random.rand() < self.p:
             tr = (np.random.rand(1) - 0.5) * 2 * self.ratio
-            data_dict["energy"] = np.clip(tr + data_dict["energy"], -1, 1)
+            data_dict["energy"] = _like(np.clip(tr + data_dict["energy"], -1, 1),
+                                        data_dict["energy"])
         return data_dict
 
 
@@ -982,9 +996,9 @@ class EnergyJitter(object):
             jitter = (
                 np.random.rand(*data_dict["energy"].shape) * 2 - 1
             ) * self.jitter_ratio
-            data_dict["energy"] = np.clip(
+            data_dict["energy"] = _like(np.clip(
                 data_dict["energy"] * (1 + jitter), self.min_val, None
-            )
+            ), data_dict["energy"])
         return data_dict
 
 
@@ -1190,7 +1204,7 @@ class GridSample(object):
                      else np.zeros(grid_coord.shape[1:], dtype=grid_coord.dtype))
         grid_coord -= min_coord
         scaled_coord -= min_coord
-        min_coord = min_coord * np.array(self.grid_size)
+        min_coord = _like(min_coord * np.array(self.grid_size), data_dict["coord"])
         key = self.hash(grid_coord)
         idx_sort = np.argsort(key)
         key_sort = key[idx_sort]
@@ -1269,8 +1283,8 @@ class GridSample(object):
             if self.return_min_coord:
                 data_dict["min_coord"] = min_coord.reshape([1, 3])
             if self.return_displacement:
-                displacement = (
-                    scaled_coord - grid_coord - 0.5
+                displacement = _like(
+                    scaled_coord - grid_coord - 0.5, data_dict["coord"]
                 )  # [0, 1] -> [-0.5, 0.5] displacement to center
                 if self.project_displacement:
                     displacement = np.sum(
@@ -1289,25 +1303,29 @@ class GridSample(object):
                 idx_select = np.cumsum(np.insert(count, 0, 0)[0:-1]) + i % count
                 idx_part = idx_sort[idx_select]
                 data_part = index_operator(data_dict, idx_part, duplicate=True)
+                # each part its own key list: index_operator(duplicate=True)
+                # hands every part the input's list, and the keys added below
+                # are this part's
+                data_part["index_valid_keys"] = list(data_part["index_valid_keys"])
                 data_part["index"] = idx_part
                 if self.return_inverse:
                     data_part["inverse"] = np.zeros_like(inverse)
                     data_part["inverse"][idx_sort] = inverse
                 if self.return_grid_coord:
                     data_part["grid_coord"] = grid_coord[idx_part]
-                    data_dict["index_valid_keys"].append("grid_coord")
+                    data_part["index_valid_keys"].append("grid_coord")
                 if self.return_min_coord:
                     data_part["min_coord"] = min_coord.reshape([1, 3])
                 if self.return_displacement:
-                    displacement = (
-                        scaled_coord - grid_coord - 0.5
+                    displacement = _like(
+                        scaled_coord - grid_coord - 0.5, data_dict["coord"]
                     )  # [0, 1] -> [-0.5, 0.5] displacement to center
                     if self.project_displacement:
                         displacement = np.sum(
                             displacement * data_dict["normal"], axis=-1, keepdims=True
                         )
-                    data_dict["displacement"] = displacement[idx_part]
-                    data_dict["index_valid_keys"].append("displacement")
+                    data_part["displacement"] = displacement[idx_part]
+                    data_part["index_valid_keys"].append("displacement")
                 data_part_list.append(data_part)
             return data_part_list
         else:

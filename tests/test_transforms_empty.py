@@ -371,3 +371,31 @@ def test_collate_multicrop_empty_full_empty():
             prepend=full[f'{name}_offset'].new_zeros(1)).tolist()
         assert int(off[-1]) == rows == int(full[f'{name}_offset'][-1])
         assert b[f'{name}_feat'].shape == (rows, 4)
+
+
+# ── every registered transform keeps float32 float32 ─────────────────────────
+#
+# Every float input above is float32. A transform that returns float64 (a
+# float64 rotation matrix, python-list clip bounds) makes a batch mix dtypes
+# when it runs with p < 1, and torch.cat then silently promotes the batch.
+
+def _floats(obj, path=''):
+    """(path, dtype) of every floating array in ``obj`` (lists by element)."""
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            yield from _floats(v, f'{path}.{k}')
+    elif isinstance(obj, (list, tuple)):
+        for i, v in enumerate(obj):
+            yield from _floats(v, f'{path}[{i}]')
+    elif isinstance(obj, np.ndarray) and np.issubdtype(obj.dtype, np.floating):
+        yield path, str(obj.dtype)
+    elif isinstance(obj, torch.Tensor) and obj.is_floating_point():
+        yield path, str(obj.dtype).replace('torch.', '')
+
+
+@pytest.mark.parametrize('cfg,kind', [pytest.param(c, k, id=i) for i, c, k in CASES])
+def test_keeps_float32(cfg, kind):
+    inp = _batch(False) if kind == 'batch' else INPUTS[kind]()
+    assert {d for _, d in _floats(inp)} == {'float32'}
+    bad = [(p, d) for p, d in _floats(_run(cfg, kind, empty=False)) if d != 'float32']
+    assert not bad, f"float32 input came out as {bad}"

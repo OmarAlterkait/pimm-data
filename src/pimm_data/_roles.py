@@ -21,6 +21,7 @@ spec                meaning / collate behaviour
 ``('label',grp)``   categorical id — compact per event to ``0..K-1`` then add running distinct-count base, joint over ``grp``
 ``('label',sp,ok)`` id of ID SPACE ``sp`` — compacted per event over the UNION of every column of ``sp`` (any part), so one object keeps one id in all of them; rows of the second row-space counted by ``ok`` (a keypoint's object), or the part's own rows if ``ok`` is None
 ``('ref',part)``    per-row foreign key into part ``part``'s rows (``-1`` = none) — concat + shift ``>= 0`` values by ``part``'s running row count
+``('views',n)``     on an OFFSET key: ``n`` entries per event (MultiCrop's packed views) — stamped by collate; :func:`split_event` takes ``n`` entries per event
 ==================  =========================================================
 
 This module is import-light (torch only) and has no pimm-data dependencies, so it can
@@ -117,6 +118,14 @@ def row_space(spec):
     if is_space_label(spec):
         return spec[2]
     return None
+
+
+def views(spec):
+    """Offset entries per event: ``n`` for an offset key whose role is
+    ``('views', n)`` (a part packing ``n`` crops per event, MultiCrop), else 1."""
+    if isinstance(spec, (tuple, list)) and len(spec) == 2 and spec[0] == 'views':
+        return int(spec[1])
+    return 1
 
 
 def is_space_label(spec):

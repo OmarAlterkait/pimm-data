@@ -27,6 +27,7 @@ import random
 import numpy as np
 import torch
 
+from . import _roles
 from .transform import TRANSFORMS, Compose
 from .utils.pdg import MOTIF_MAP, PID_MAP
 
@@ -593,4 +594,8 @@ class Densify:
         batch[pfx + self.dense_key] = dense_ops.densify(
             wire, batch[pfx + self.time_key], batch[pfx + self.value_key],
             batch[pfx + self.plane_key], off, self.geom)
+        # one (W, T) grid per event, stacked: whole-event, not rows of the part
+        # it is prefixed with (split_event takes event i's grid, not rows)
+        if '_roles' in batch:
+            batch['_roles'] = {**batch['_roles'], pfx + self.dense_key: _roles.EVENT}
         return batch
