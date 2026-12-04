@@ -23,6 +23,7 @@ from pimm_data import JAXTPCDataset, production_files
 from pimm_data import _resolve
 from pimm_data._keypoints import KINDS
 from pimm_data._shard_meta import clear_cache
+from pimm_data.testing import production_task
 from pimm_data.testing import (PRODUCTION_OUTSIDE, make_production_sample,
                                production_task)
 
@@ -89,7 +90,8 @@ def test_steps_join_step_deposit(sample):
         # the volumes' rows interleave in the step file (Geant4 order)
         v = s['volume_id'][:, 0]
         inside = v[v >= 0]
-        assert (np.diff(inside) != 0).sum() > len(np.unique(inside)) - 1
+        if len(np.unique(inside)) > 1:      # not with one volume empty
+            assert (np.diff(inside) != 0).sum() > len(np.unique(inside)) - 1
         # a group's steps carry one track: the fragment's own, or one it merged
         ok = s['group'] >= 0
         fr = x['group']['fragment'][s['group'][ok]]
@@ -307,7 +309,10 @@ def _thin_sensor(data, ro, tmp_path):
                       for v in f[e] for pk in f[e][v]]
             for name in planes:
                 g = f[name]
+                if not len(g['values']):
+                    continue
                 keep = np.arange(len(g['values'])) % 3 != 1
+                g.attrs['n_pixels'] = int(keep.sum())
                 for c in coords:
                     a = (np.cumsum(g[f'delta_{c}'][()].astype(np.int64))
                          + int(g.attrs[f'{c}_start']))[keep]
@@ -347,6 +352,48 @@ def test_hits_on_sensor_only(sample, tmp_path):
     assert dropped > 0
     with pytest.raises(ValueError, match='hits_on_sensor_only'):
         JAXTPCDataset(copy, ro, modalities=('sensor',), hits_on_sensor_only=True)
+
+
+def test_empty_sensor_group_is_refused(sample, tmp_path):
+    """A sensor plane is always written with its datasets and attrs (zero-
+    length when it has no cell): a group missing them is not read."""
+    ro, data = sample
+    copy = _copy(data, tmp_path)
+    path = production_files(copy, ro)['sensor'][0]
+    with h5py.File(path, 'r+') as f:
+        g = f['entry_000000/volume_1'][sorted(f['entry_000000/volume_1'])[0]]
+        for k in list(g):
+            del g[k]
+    with pytest.raises(KeyError):
+        JAXTPCDataset(copy, ro, modalities=('sensor',)).get_data(0)
+
+
+def test_volume_with_nothing(sample):
+    """The fixture's last event of each task has nothing in volume 0, as
+    production writes it: every option reads it, ``volume=0`` gives an
+    empty sample with no group."""
+    ro, data = sample
+    e = N_EVENTS - 1
+    for kw in (dict(), dict(volume=0), dict(volume=1),
+               dict(in_window_only=True)):
+        ds = JAXTPCDataset(data, ro, modalities=('step', 'hits', 'sensor'),
+                           labels='all', sensor_group=True,
+                           hits_on_sensor_only=True, tasks=production_task(0, MERGE),
+                           **kw)
+        x = ds.get_data(e)
+        assert not (x['group']['volume'] == 0).any()
+        if kw.get('volume') == 0:
+            assert len(x['group']['volume']) == 0
+            for part in ('step', 'hits', 'sensor'):
+                assert len(x[part]['coord']) == 0
+    # the group table does not depend on which modalities are read
+    full = JAXTPCDataset(data, ro, modalities=('step', 'hits'))
+    for mods in (('hits',), ('sensor',)):
+        ds = JAXTPCDataset(data, ro, modalities=mods,
+                           sensor_group='sensor' in mods)
+        for i in range(len(ds)):
+            np.testing.assert_array_equal(ds.get_data(i)['group']['volume'],
+                                          full.get_data(i)['group']['volume'])
 
 
 def _top_hit(h):

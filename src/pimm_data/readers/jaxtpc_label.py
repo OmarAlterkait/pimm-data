@@ -80,7 +80,7 @@ def read_label(evt, volume=None):
                          "row index")
     inter['reaction'] = np.array(
         [r.decode() if isinstance(r, bytes) else str(r)
-         for r in inter['reaction']])
+         for r in inter['reaction']], dtype=str)
     out = {'particle': p, 'interaction': inter}
     for k, g in evt.items():
         if k.startswith('volume_') and isinstance(g, h5py.Group) and (

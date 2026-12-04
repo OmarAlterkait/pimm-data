@@ -35,6 +35,15 @@ is missing always raises. `campaign_tasks(root, readout)` lists the tasks whose
 files are all written (a campaign still running has some that are not).
 Files are blosc-compressed: h5py needs `hdf5plugin`.
 
+Every entry has every `volume_V` and plane group, each with all its datasets
+and attrs; a plane or volume with nothing in it has them zero-length
+(`n_pixels`, `n_entries`, `n_steps` 0). The readers check those counts and
+refuse a group missing a dataset. Empty volumes happen: in f3_10k 19 of 100,000
+events have a volume no charge reaches inside the readout window (no
+interaction at t ~ 0 there, and only single particles too late or too far
+from the anode). With `volume=N` such an event is a sample with no row; every
+transform takes it.
+
 | file | content | part |
 |---|---|---|
 | edep-sim step | every Geant4 step: `positions` (float32 mm), `de`, `dx`, `theta`, `phi`, `t` (ns), `p`, `track_id` | `step`: `coord`, `energy`, `dx`, `theta`, `phi`, `t0_us`, `p`, `track_id` |

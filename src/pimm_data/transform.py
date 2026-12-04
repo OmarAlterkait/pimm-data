@@ -154,13 +154,22 @@ def _rotation_matrix(axis, angle):
     raise NotImplementedError
 
 
+def _bbox_center(coord):
+    """Bounding-box midpoint of ``coord`` (N, D); the origin for an empty part
+    (no points has no extent; the origin keeps a rotation/shift a no-op on it
+    and well-defined for the part's other positions)."""
+    coord = np.asarray(coord)
+    if coord.shape[0] == 0:
+        return np.zeros(coord.shape[1:], dtype=coord.dtype)
+    return (coord.min(axis=0) + coord.max(axis=0)) / 2
+
+
 def _rotate_about_center(data_dict, rot_t, center=None):
     """Rotate ``coord`` (+ co-transform ``vertex`` and ``normal``) by ``rot_t``
     about ``center`` (bbox midpoint when None). Shared by the rotate transforms."""
     if "coord" in data_dict:
         if center is None:
-            center = (data_dict["coord"].min(axis=0)
-                      + data_dict["coord"].max(axis=0)) / 2
+            center = _bbox_center(data_dict["coord"])
         center = np.asarray(center)
         data_dict["coord"] = (data_dict["coord"] - center) @ rot_t.T + center
         _apply_to_v3_vertex(
@@ -472,17 +481,23 @@ class NormalizeCoord(object):
     def __call__(self, data_dict):
         if "coord" in data_dict.keys():
             # modified from pointnet2
-            if self.center is None:
-                centroid = np.mean(data_dict["coord"], axis=0)
-            else:
+            n = data_dict["coord"].shape[0]
+            if self.center is not None:
                 centroid = np.array(self.center)
+            elif n:
+                centroid = np.mean(data_dict["coord"], axis=0)
+            else:   # no points: no centroid; the origin leaves the part as is
+                centroid = np.zeros(data_dict["coord"].shape[1:])
             data_dict["coord"] -= centroid
 
-            if self.scale is None:
-                m = np.max(np.sqrt(np.sum(data_dict["coord"] ** 2, axis=1)))
-                scale = m
-            else:
+            if self.scale is not None:
                 scale = self.scale
+            else:
+                m = (np.max(np.sqrt(np.sum(data_dict["coord"] ** 2, axis=1)))
+                     if n else 0.0)
+                # no points, or one point (or all coincident): zero extent;
+                # dividing by it gives NaN, so leave the scale at 1
+                scale = m if m > 0 else 1.0
             data_dict["coord"] = data_dict["coord"] / scale
             _apply_to_v3_vertex(
                 data_dict, lambda vertex: (vertex - centroid) / scale)
@@ -582,7 +597,8 @@ class RelativeLogNormalize(object):
 
     def relative_log_transform(self, x):
         x = np.asarray(x, dtype=np.float32)
-        x = x - np.min(x)
+        if x.size:   # an empty array has no minimum (and nothing to shift)
+            x = x - np.min(x)
         x = np.clip(x, 0.0, self.max_val)
         y = np.log1p(x / self.scale) / self.denom
         y = self.out_min + y * (self.out_max - self.out_min)
@@ -615,7 +631,10 @@ class MomentumTransform(object):
 class PositiveShift(object):
     def __call__(self, data_dict):
         if "coord" in data_dict.keys():
-            coord_min = np.min(data_dict["coord"], 0)
+            coord = data_dict["coord"]
+            # an empty part has no minimum: shift by nothing
+            coord_min = (np.min(coord, 0) if coord.shape[0]
+                         else np.zeros(coord.shape[1:], dtype=coord.dtype))
             data_dict["coord"] -= coord_min
             _apply_to_v3_vertex(data_dict, lambda vertex: vertex - coord_min)
         return data_dict
@@ -634,8 +653,7 @@ class CenterShift(object):
             # Each axis's center depends only on that axis's column (untouched
             # by the other axes' shifts), so one min/max pass is equivalent to
             # the old per-branch recompute.
-            centers = (data_dict["coord"].min(axis=0)
-                       + data_dict["coord"].max(axis=0)) / 2
+            centers = _bbox_center(data_dict["coord"])
             for dim, ax in enumerate(("x", "y", "z")):
                 if ax not in self.axes:
                     continue
@@ -662,6 +680,9 @@ class ConditionalRandomTransform(object):
         if "coord" not in data_dict.keys():
             return data_dict
         coord = data_dict["coord"]
+        if coord.shape[0] == 0:
+            # no points: none near a wall, nothing to translate
+            return data_dict
 
         for dim, axis in enumerate(("x", "y", "z")):
             if axis not in self.axes:
@@ -985,6 +1006,9 @@ class ElasticDistortion(object):
         blurx = np.ones((3, 1, 1, 1)).astype("float32") / 3
         blury = np.ones((1, 3, 1, 1)).astype("float32") / 3
         blurz = np.ones((1, 1, 3, 1)).astype("float32") / 3
+        if coords.shape[0] == 0:
+            # no points to displace (and no extent to size the noise grid by)
+            return coords
         coords_min = coords.min(0)
 
         # Create Gaussian noise tensor of the size given by granularity.
@@ -1077,13 +1101,13 @@ class Voxelize(object):
         size = np.broadcast_to(np.asarray(self.grid_size, np.float64), (dim,))
         org = np.broadcast_to(np.asarray(self.origin, np.float64), (dim,))
         cell = np.floor((coord - org) / size).astype(np.int64)
-        if n == 0:
-            if self.return_grid_coord:
-                data_dict["grid_coord"] = cell
-            return data_dict
-        _, inv = np.unique(cell, axis=0, return_inverse=True)
-        inv = inv.ravel()
-        n_vox = int(inv.max()) + 1
+        if n:
+            _, inv = np.unique(cell, axis=0, return_inverse=True)
+            inv = inv.ravel()
+        else:   # no points, no cells: run the same path on zero rows so the
+            # output keys (index_valid_keys, float32 coord, ...) match
+            inv = np.zeros(0, np.int64)
+        n_vox = int(inv.max()) + 1 if n else 0
         if self.class_key in data_dict:
             m = np.asarray(data_dict[self.class_key]).ravel()
             ok = (m >= 0) & (m < len(self._RANK_OF_MOTIF))
@@ -1095,7 +1119,8 @@ class Voxelize(object):
              if self.time_key in data_dict else np.zeros(n))
         order = np.lexsort((t, rank, inv))
         sorted_inv = inv[order]
-        winner = order[np.r_[True, sorted_inv[1:] != sorted_inv[:-1]]]   # cell k -> its winner
+        first = np.r_[True, sorted_inv[1:] != sorted_inv[:-1]] if n else np.zeros(0, bool)
+        winner = order[first]   # cell k -> its winner
         sums = {}
         for k in self.sum_keys:
             if k in data_dict and len(data_dict[k]) == n:
@@ -1160,7 +1185,9 @@ class GridSample(object):
         assert "coord" in data_dict.keys()
         scaled_coord = data_dict["coord"] / np.array(self.grid_size)
         grid_coord = np.floor(scaled_coord).astype(int)
-        min_coord = grid_coord.min(0)
+        # an empty part has no minimum: the origin (zero-length outputs below)
+        min_coord = (grid_coord.min(0) if grid_coord.shape[0]
+                     else np.zeros(grid_coord.shape[1:], dtype=grid_coord.dtype))
         grid_coord -= min_coord
         scaled_coord -= min_coord
         min_coord = min_coord * np.array(self.grid_size)
@@ -1169,10 +1196,12 @@ class GridSample(object):
         key_sort = key[idx_sort]
         _, inverse, count = np.unique(key_sort, return_inverse=True, return_counts=True)
         if self.mode == "train":  # train mode
+            # count is empty for an empty part (no voxels): nothing to draw
             idx_select = (
                 np.cumsum(np.insert(count, 0, 0)[0:-1])
-                + np.random.randint(0, count.max(), count.size) % count
-            )
+                + (np.random.randint(0, count.max(), count.size) % count
+                   if count.size else np.zeros(0, dtype=count.dtype))
+            ).astype(np.int64)
             idx_unique = idx_sort[idx_select]
             if "sampled_index" in data_dict:
                 # for ScanNet data efficient, we need to make sure labeled point is sampled.
@@ -1253,7 +1282,10 @@ class GridSample(object):
 
         elif self.mode == "test":  # test mode
             data_part_list = []
-            for i in range(count.max()):
+            # an empty part has no voxels, so no multiplicity: still emit ONE
+            # (empty) part, so a consumer sees the same structure as always
+            n_parts = int(count.max()) if count.size else 1
+            for i in range(n_parts):
                 idx_select = np.cumsum(np.insert(count, 0, 0)[0:-1]) + i % count
                 idx_part = idx_sort[idx_select]
                 data_part = index_operator(data_dict, idx_part, duplicate=True)
@@ -1449,6 +1481,13 @@ class LocalCovarianceFeatures(object):
         coord = np.asarray(data_dict["coord"]).astype(np.float32, copy=False)
         n_points = coord.shape[0]
         if n_points == 0:
+            # no points: the same output keys, zero rows
+            data_dict[self.out_keys[0]] = np.zeros((0, 3), dtype=coord.dtype)
+            data_dict[self.out_keys[1]] = np.zeros((0, 4), dtype=coord.dtype)
+            valid = data_dict.setdefault(
+                "index_valid_keys", list(_DEFAULT_INDEX_VALID_KEYS))
+            valid.append(self.out_keys[0])
+            valid.append(self.out_keys[1])
             return data_dict
 
         # query kNN
@@ -1470,7 +1509,11 @@ class LocalCovarianceFeatures(object):
         center = coord[:, None, :]  # (N, 1, 3)
         offsets = neighbors - center
 
-        if self.gaussian_weight:
+        if offsets.shape[1] == 0:
+            # a single point (self dropped): no neighbours, no spread; a
+            # mean over zero neighbours would be NaN
+            cov = np.zeros((n_points, 3, 3), dtype=np.float32)
+        elif self.gaussian_weight:
             if self.gaussian_sigma is None:
                 sigma = np.median(dists, axis=1, keepdims=True) + 1e-6
             else:
@@ -1503,8 +1546,10 @@ class LocalCovarianceFeatures(object):
         data_dict[self.out_keys[0]] = local_eigvals
         data_dict[self.out_keys[1]] = local_shape
 
-        data_dict["index_valid_keys"].append(self.out_keys[0])
-        data_dict["index_valid_keys"].append(self.out_keys[1])
+        valid = data_dict.setdefault(
+            "index_valid_keys", list(_DEFAULT_INDEX_VALID_KEYS))
+        valid.append(self.out_keys[0])
+        valid.append(self.out_keys[1])
         return data_dict
 
 

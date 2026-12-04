@@ -6,7 +6,8 @@ sparse cells: ``delta_<c>`` int16 (cumulative sum + attr ``<c>_start``) and
 ``values`` (wire: uint16 ADC with attr ``pedestal``; pixel: int32). ``config``
 carries ``num_time_steps`` and, for wire, ``num_wires`` and ``pedestals``
 (n_volumes, 3: U, V, Y). Output: ``{'volume_V_<plane>': {<c>..., 'value'}}``,
-wire values pedestal-subtracted.
+wire values pedestal-subtracted. A plane with no cell has the same
+datasets and attrs, zero-length (``n_pixels`` 0).
 """
 
 import h5py
@@ -77,6 +78,9 @@ class JAXTPCSensorReader(ShardReaderBase):
                     a += int(g.attrs[f'{c}_start'])
                     d[c] = a
                 d['value'] = g['values'][:].astype(np.float32)
+                if len(d['value']) != int(g.attrs['n_pixels']):
+                    raise ValueError(f"{g.name}: {len(d['value'])} values, "
+                                     f"n_pixels {int(g.attrs['n_pixels'])}")
                 if self.readout_type == 'wire':
                     d['value'] -= int(g.attrs['pedestal'])
                 out[label] = d

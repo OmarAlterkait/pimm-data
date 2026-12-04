@@ -234,7 +234,10 @@ class JAXTPCDataset(ShardEventDataset):
         # both options match hits to sensor cells: both files are read
         read = set(self._modalities) | (
             {'sensor', 'hits'} if hits_on_sensor_only or sensor_group else set())
-        need = sorted(read) + (['step_deposit'] if 'step' in read else []) + (
+        # step_deposit: the steps' readout view, and every event's group
+        # count (whenever groups are referenced)
+        groups = bool({'step', 'hits'} & read) or sensor_group
+        need = sorted(read) + (['step_deposit'] if groups else []) + (
             ['label'] if use_label else [])
         missing = [m for m in need if not files.get(m)]
         if missing:
@@ -253,6 +256,7 @@ class JAXTPCDataset(ShardEventDataset):
             # edep-sim job and entry that hold the event's steps
             self.step_reader = EdepSimStepReader(
                 files['step'], include_physics=include_physics)
+        if groups:
             self.step_deposit_reader = JAXTPCStepDepositReader(
                 files['step_deposit'], volume=volume)
         if 'sensor' in read:
@@ -327,6 +331,8 @@ class JAXTPCDataset(ShardEventDataset):
                 meta['event_ids'][num])
             n_groups = self._join_step_deposit(
                 data['step'], self.step_deposit_reader.read_event(real_idx))
+        elif self.step_deposit_reader is not None:
+            n_groups = self.step_deposit_reader.group_counts(real_idx)
 
         self._build_relations(data, label, refs, n_groups)
         if label is not None:
@@ -402,7 +408,8 @@ class JAXTPCDataset(ShardEventDataset):
         qs[ok] = q[ok] / np.maximum(tot[grp[ok]], 1e-30)
         # a group whose steps carry no charge: equal shares
         cnt = np.bincount(grp[ok], minlength=len(tot))
-        dead = ok & (tot[np.maximum(grp, 0)] <= 0)
+        dead = ok.copy()                   # no group at all: nothing to index
+        dead[ok] = tot[grp[ok]] <= 0
         qs[dead] = 1.0 / cnt[grp[dead]]
         st['volume_id'] = vid[:, None]
         st['group'] = grp
@@ -524,9 +531,9 @@ class JAXTPCDataset(ShardEventDataset):
         groups follow those of the volumes before it (pysupera numbers them
         so, since a particle can cross volumes). Its ``volume``, and with the
         label ``fragment`` (ref -> ``particle``: pysupera's fragment of the
-        group, -1: none). A volume's group count is step_deposit's, the
-        label's (they must agree), or, for hits alone, the largest id its
-        hits name. ``refs``: ``{part: (planes, per-plane volume-local group
+        group, -1: none). A volume's group count is step_deposit's
+        ``group_runs`` (read whenever groups are referenced) and the label's;
+        they must agree. ``refs``: ``{part: (planes, per-plane volume-local group
         ids)}``; ``hits.group`` (and with ``sensor_group`` ``sensor.group``)
         references it like ``step.group``."""
         if n_groups is None and label is None and not refs:
@@ -543,10 +550,6 @@ class JAXTPCDataset(ShardEventDataset):
                             f"volume {v}: {a} groups in step_deposit, {b} in "
                             "the label file — not the same event")
             per.update({v: len(g) for v, g in lab.items()})
-        if 'hits' in refs and n_groups is None and label is None:
-            for plane, gid in zip(*refs['hits']):
-                v = int(plane.split('_')[1])
-                per[v] = max(per.get(v, 0), int(gid.max()) + 1 if len(gid) else 0)
         vols = sorted(per)
         base = _group_base(per)
         group = {'volume': np.concatenate(

@@ -82,6 +82,10 @@ class JAXTPCHitsReader(ShardReaderBase):
                 if f'group_center_{coords[0]}' not in pg:
                     raise ValueError(f'{pg.name}: no group_center_{coords[0]}; '
                                      f'not a {self.readout_type} hits plane')
-                out[label] = dict(zip(coords + ('group_id', 'charge'),
-                                      self.decode_plane(pg, coords)))
+                d = dict(zip(coords + ('group_id', 'charge'),
+                             self.decode_plane(pg, coords)))
+                if len(d['charge']) != int(pg.attrs['n_entries']):
+                    raise ValueError(f"{pg.name}: {len(d['charge'])} entries, "
+                                     f"n_entries {int(pg.attrs['n_entries'])}")
+                out[label] = d
         return out
