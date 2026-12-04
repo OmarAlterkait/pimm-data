@@ -2,11 +2,11 @@
 
     python examples/doraemon/step_labl.py [wire|pixel]
 
-Every Geant4 step of the event. A step's labels are its JAXTPC group's (step_deposit),
+The recorded steps of the event (those whose charge reaches a plane inside the window). A step's labels are its JAXTPC group's (step_deposit),
 resolved through pysupera's label file: segment_motif (shower, track, michel, delta, le)
 and instance_particle (-1 on LE steps with le_is_stuff, and on steps of groups pysupera
 does not own). Change labels= for another choice ('all', 'fragment', ...).
-in_window_only=True keeps only the steps whose charge reaches a plane inside the window.
+in_window_only=False loads every Geant4 step instead.
 """
 import sys
 

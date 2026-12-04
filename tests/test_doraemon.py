@@ -59,7 +59,7 @@ def _raw(ds, i):
 
 
 def test_steps_join_step_deposit(sample):
-    ds = _ds(sample, modalities=('step',), labels='all')
+    ds = _ds(sample, modalities=('step',), labels='all', in_window_only=False)
     assert len(ds) == N_EVENTS * N_TASKS
     merged = 0
     for i in range(len(ds)):
@@ -159,7 +159,8 @@ def test_fragment_keypoints_follow_pysupera(sample):
     and the LE 5 (head 1 holds its own)."""
     for stuff, want in ((True, [1, 3, 4]), (False, [1, 2, 3, 4, 5])):
         ds = _ds(sample, modalities=('step',), labels='all',
-                 keypoints=('all', 'fragment'), le_is_stuff=stuff)
+                 keypoints=('all', 'fragment'), le_is_stuff=stuff,
+                 in_window_only=False)
         for i in range(len(ds)):
             x = ds.get_data(i)
             s, p = x['step'], x['particle']
@@ -183,9 +184,10 @@ def test_fragment_keypoints_follow_pysupera(sample):
 
 
 def test_in_window_only_and_volume(sample):
-    full = _ds(sample, modalities=('step',), labels='all')
-    inw = _ds(sample, modalities=('step',), labels='all', in_window_only=True)
-    v1 = _ds(sample, modalities=('step', 'hits'), labels='all', volume=1)
+    full = _ds(sample, modalities=('step',), labels='all', in_window_only=False)
+    inw = _ds(sample, modalities=('step',), labels='all')   # the default
+    v1 = _ds(sample, modalities=('step', 'hits'), labels='all', volume=1,
+             in_window_only=False)
     for i in range(2):
         a, b, c = full.get_data(i), inw.get_data(i), v1.get_data(i)
         keep = a['step']['in_window'][:, 0] == 1
@@ -203,7 +205,7 @@ def test_in_window_only_and_volume(sample):
 
 
 def test_step_and_hits_share_groups_without_labels(sample):
-    ds = _ds(sample, modalities=('step', 'hits'))
+    ds = _ds(sample, modalities=('step', 'hits'), in_window_only=False)
     for i in range(len(ds)):
         x = ds.get_data(i)
         assert 'particle' not in x and 'fragment' not in x['group']
@@ -255,8 +257,6 @@ def test_tasks_jobs_and_errors(sample, tmp_path):
     assert [os.path.basename(p) for p in one['step']] == [
         'edepsim_j000002-000002_step.h5', 'edepsim_j000003-000003_step.h5']
     assert len(JAXTPCDataset(data, ro, tasks=[t1], modalities=('step',))) == N_EVENTS
-    with pytest.raises(ValueError, match='in_window_only'):
-        JAXTPCDataset(data, ro, modalities=('hits',), in_window_only=True)
     with pytest.raises(ValueError, match='no .*files'):
         JAXTPCDataset(data, ro, tasks='j999999-*', modalities=('hits',))
 
@@ -375,7 +375,7 @@ def test_volume_with_nothing(sample):
     ro, data = sample
     e = N_EVENTS - 1
     for kw in (dict(), dict(volume=0), dict(volume=1),
-               dict(in_window_only=True)):
+               dict(in_window_only=False)):
         ds = JAXTPCDataset(data, ro, modalities=('step', 'hits', 'sensor'),
                            labels='all', sensor_group=True,
                            hits_on_sensor_only=True, tasks=production_task(0, MERGE),

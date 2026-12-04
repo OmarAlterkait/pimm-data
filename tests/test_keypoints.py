@@ -96,7 +96,7 @@ def test_fragment_first_point_is_one_of_its_steps(files, jaxtpc_is_synthetic):
     groups, its track's first groups labelled another fragment and -1)."""
     tol = 1e-3 if jaxtpc_is_synthetic else 0.5
     ds = _ds(files, labels=('instance_fragment',), keypoints='fragment',
-             le_is_stuff=False)
+             le_is_stuff=False, in_window_only=False)
     n = far = 0
     for i in range(min(len(ds), 200)):
         s = ds.get_data(i)['step']

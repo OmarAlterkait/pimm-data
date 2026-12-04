@@ -132,8 +132,9 @@ class JAXTPCDataset(ShardEventDataset):
         (``'start'``) or at its first visible step (``'first'``).
     in_window_only : bool
         Keep only the steps whose charge reaches some plane of this readout
-        inside its window. By default every step is kept, and
-        ``step.in_window`` says which do.
+        inside its window: what the detector recorded (the default).
+        ``False`` keeps every Geant4 step, and ``step.in_window`` says which
+        were recorded. Only steps are selected; other modalities ignore it.
     include_physics : bool
         Also read the steps' ``dx``, ``theta``, ``phi``, ``p``, ``t0_us``,
         ``charge``, ``photons``.
@@ -172,7 +173,7 @@ class JAXTPCDataset(ShardEventDataset):
         keypoints=None,
         le_is_stuff=True,
         momentum='start',
-        in_window_only=False,
+        in_window_only=True,
         include_physics=True,
         hits_on_sensor_only=False,
         sensor_group=False,
@@ -207,9 +208,6 @@ class JAXTPCDataset(ShardEventDataset):
             raise ValueError(f"momentum={momentum!r}: 'start' or 'first'.")
         if keypoints is not None:
             keypoints = _keypoints.expand(keypoints)
-        if in_window_only and 'step' not in self._modalities:
-            raise ValueError("in_window_only= selects steps; modalities="
-                             f"{self._modalities} has no 'step'")
         if hits_on_sensor_only and 'hits' not in self._modalities:
             raise ValueError("hits_on_sensor_only= selects hits; modalities="
                              f"{self._modalities} has no 'hits'")
