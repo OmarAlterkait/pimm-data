@@ -110,7 +110,8 @@ entry on the wrong side of `Collect` when the dataset is built. `Mix3D` is a
 tail entry (train pipeline, before `ToDevice`), not a collate argument.
 `ToDevice(device=…)` is the device step; then `Densify` builds the per-plane
 grids **on-device**. It takes `geom=` (a config-derived plane registry via
-`geometry.load_plane_registry`, since real shards lack `n_wires` attrs) and
+`geometry.load_plane_registry`, or `JAXTPCDataset.plane_geometry()` from the
+sensor files' `config`) and
 `modality='sensor'`, and dispatches numpy (per-event sub-dict) vs torch
 (collated batch) on whether `<part>_offset` is present.
 Example: `tests/test_loader.py::test_loader_applies_the_tail`; helix builds its GPU tail with `helix.data.transforms.build_sensor_gpu_stages`.
@@ -134,8 +135,8 @@ in `configs/` or `examples/`: the tail's working example is the test above.
 
 JAXTPC reads one format: the doraemon production as dprod writes it
 (docs/DORAEMON.md) — `JAXTPCDataset(campaign_data_root, readout, tasks=...)`.
-`step` is edep-sim's every Geant4 step (found by `event_id` in the step file of
-its job; a task merges several jobs), joined to the readout's `step_deposit`
+`step` is edep-sim's every Geant4 step (entry `job_event` of the step file of
+its job `job_id`, checked against `event_id`; a task merges several jobs), joined to the readout's `step_deposit`
 (volume, group, charge, in_window); `hits` and `sensor` are per task. There is
 a `group` part whenever step, hits or labels are loaded (event-wide JAXTPC groups), referenced by `step.group` /
 `hits.group` (`('ref','group')`) plus `step.qs` — the step <-> hits
@@ -150,23 +151,26 @@ stuff by default (`le_is_stuff`). See docs/LABELS.md. LUCiD keeps `labl` as a mo
 
 ### Missing data and provenance
 
-The joint index (`_joint_index.py`) pairs shards across modalities by
-`(run, trailing filename token)` and **raises by default** on missing or
+The joint index (`_joint_index.py`) pairs shards across modalities by the
+dprod task token (`j000000-000004`), else the trailing filename token, and **raises by default** on missing or
 partial data: a shard absent from a modality, a shard that does not open, an
 event present in some modalities and not others, or tags that do not
 identify shards. `allow_partial=True` (a corpus mid-build) warns and aligns
 on the intersection instead. Event filters (LUCiD `min_segments`)
 are not gaps: presence is compared before filtering (`reader.present`).
 Different `event_id`s for one event always raise. `dataset.provenance`
-(`_provenance.py`) reports what wrote each modality (JAXTPC git commit,
-pysupera commit and input hashes); data from more than one
-`production_version` raises. JAXTPC's edep-sim step reader sits outside the
-shard pairing (`outside_joint_index`): it is looked up by `event_id`.
+(`_provenance.py`) reports what wrote each modality (the `config` attrs
+`production_version`, `format_version`, `git_repo`/`git_commit`/`git_dirty`,
+which JAXTPC's files carry); data from more than one `production_version`
+raises. JAXTPC's edep-sim step reader sits outside the shard pairing
+(`_build_joint_index(..., exclude=('step',))`): it is looked up by `job_id` /
+`job_event` and checked against `event_id`.
 
 ### Detector-specific quirks
 
-- **JAXTPC readout** is given (`readout='wire'|'pixel'`) and checked against
-  the files' `readout_type`. Coord dimensionality and the per-volume plane
+- **JAXTPC readout** is given (`readout='wire'|'pixel'`) and picks the
+  `jaxtpc_<ro>/` and `supera_<ro>/` files (it is not checked against the
+  files' `readout_type`). Coord dimensionality and the per-volume plane
   filter (`volume=N`) depend on it.
 - **`labels`** (JAXTPC) names per-point labels; there is no bare
   `segment`/`instance`. A transform that reads the bare key (`RemapSegment`

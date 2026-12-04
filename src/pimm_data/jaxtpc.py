@@ -693,7 +693,7 @@ def _group_base(counts):
 def production_files(data_root, readout, tasks='*', bucket='*'):
     """The files of a dprod campaign's ``data/`` directory, per modality::
 
-        data/edepsim/<bucket>/edepsim_<job>_step.h5        one per edep-sim job
+        data/edepsim/<bucket>/edepsim_j<job>-<job>_step.h5  one per edep-sim job
         data/jaxtpc_<ro>/<bucket>/jaxtpc_<ro>_<task>/{sensor,hits,step_deposit}/*.h5
         data/supera_<ro>/<bucket>/supera_<ro>_<task>/supera_<ro>_<task>.h5
 
@@ -702,8 +702,8 @@ def production_files(data_root, readout, tasks='*', bucket='*'):
     ``bucket``: a glob pattern (``'j000000'``). A
     task merges several edep-sim jobs (``j000000-000004`` holds jobs 0-4, each
     its own step file): ``'step'`` lists the files of the matched tasks' jobs.
-    The other modalities pair by the task token; steps are found by
-    ``event_id``."""
+    The other modalities pair by the task token; an event's steps are
+    entry ``job_event`` of its job's step file, checked against ``event_id``."""
     import glob
     import os
     import re

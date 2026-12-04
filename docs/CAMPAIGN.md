@@ -138,8 +138,8 @@ config_000001); Optical interaction (**K=4836 chunks / 72.2M packed samples /
 24 interaction classes** on 2 real events). Real-data findings:
 - **DONE — LUCiD step↔`edep` via a symlink mirror:** the LUCiD step reader globs
   `step/wc_step_*` but WAND ships `edep/wc_edep_*`.
-  `scripts/make_wand_step_mirror.sh` builds
-  `/sdf/data/neutrino/omara/wand_sk_like_step/config_NNNNNN/` with
+  `/sdf/data/neutrino/omara/wand_sk_like_step/config_NNNNNN/` (built by a
+  script not in this repo) has
   `step/wc_step_*.h5 → cjesus …/edep/wc_edep_*.h5` (sensor/hits/labl dir-symlinked
   through). LUCiD `ssl_step` / `seg_step` / `recon_sensor_to_step` now load REAL
   WAND through this root (verified: ssl_step 4 global/12 local crops; recon

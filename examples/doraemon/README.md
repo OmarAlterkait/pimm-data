@@ -1,14 +1,14 @@
 # Loading the doraemon production
 
 The doraemon production format: edep-sim -> JAXTPC wire / pixel -> pysupera, run by dprod
-(format: JAXTPC `experiments/doraemon_sizes/proposed/FORMAT_SPEC.md`; loader:
+(format: JAXTPC `docs/production/data-formats.md`; loader:
 `docs/DORAEMON.md`). pimm-data reads the files as written.
 
 The campaign being produced is `doraemon_2026_f3_10k`:
 
 ```
 /sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data/
-    edepsim/<bucket>/edepsim_<job>_step.h5      every Geant4 step (one file per edep-sim job,
+    edepsim/<bucket>/edepsim_j<job>-<job>_step.h5  every Geant4 step (one file per edep-sim job,
                                                 200 events); the readouts share it
     jaxtpc_{wire,pixel}/<bucket>/jaxtpc_{ro}_<task>/
         step_deposit/   per volume: the steps inside it, their charge, photons, JAXTPC group,
@@ -22,8 +22,8 @@ The campaign being produced is `doraemon_2026_f3_10k`:
 
 A task (`j000000-000004`) merges 5 edep-sim jobs (1,000 events); its entries carry
 `job_id`, `job_event` and the campaign-unique `event_id` (`/dprod/events`). The JAXTPC and
-pysupera files of a task pair by the task token; each event's steps are found in the step
-file of its job by `event_id`.
+pysupera files of a task pair by the task token; each event's steps are entry `job_event`
+of the step file of its job `job_id`, checked against its `event_id`.
 
 One truth chain, the same in step and hits:
 step row -> step_deposit group -> label `fragment_id` -> fragment row -> instance ->
@@ -79,7 +79,7 @@ pysupera's target (`DORAEMON_ROOT`, `DORAEMON_READOUT`).
 |---|---|---|
 | `step` | every Geant4 step | `coord` (mm), `energy` (MeV), `track_id`, `dx`, `theta`, `phi`, `p`, `t0_us`; from step_deposit `volume_id` (-1: no volume), `group`, `charge`, `photons` (NaN outside a volume), `in_window` (1: reaches a plane of this readout inside its window); labels |
 | `hits` | hit entries | `coord` ((wire, time) or (py, pz, time)), `energy` (wire: electrons, pixel: electron/us), `plane_id`, `group`; labels |
-| `sensor` | readout | unchanged (no labels) |
+| `sensor` | readout | no labels, unless `sensor_group=True` (`group` and labels through it) |
 | `group` | JAXTPC groups | `volume`, `fragment` (row of `particle`; -1: a group pysupera gave no fragment) |
 | `particle` | pysupera's particles (ids = rows) | `pdg`, `is_primary`, `momentum_*`, `fragment`, `instance`, `fragment_instance`, `parent`, `ancestor`, `interaction`, first / last points, `track_id`, `parent_track_id` |
 | `interaction` | interactions | `vertex`, `reaction`, ... |
@@ -134,7 +134,7 @@ a part `keypoint`. They are not projected to hits. See `docs/LABELS.md` (Keypoin
 | step | steps, `step.group` | + labels; `group` -> fragment |
 | hits | entries, `hits.group` | + labels |
 | step + hits | both, linked by `group` | + labels and the object tables |
-| sensor | readout | (sensor carries no labels) |
+| sensor | readout | labels only with `sensor_group=True` |
 
 ## Pixel readout with labels
 
