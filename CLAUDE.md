@@ -120,9 +120,8 @@ Example: `tests/test_loader.py::test_loader_applies_the_tail`; helix builds its 
 (`helix.tpc`) — LArTPC physics does not belong in a generic data layer. The
 registration is LOCKSTEP: `_registry.py` raises `KeyError` on a duplicate, so
 a pimm-data predating the move plus a current helix fails to import. Anything
-in this tree still naming those transforms is stale, including
-`examples/bench_dense.py`, which raises `KeyError: AddNoise` and is no longer
-a working verifier.
+in this tree still naming those transforms is stale. There is no dense recipe
+in `configs/` or `examples/`: the tail's working example is the test above.
 
 ### Modality semantics and FK chain
 
