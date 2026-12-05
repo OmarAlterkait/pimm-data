@@ -122,7 +122,9 @@ class JAXTPCDataset(ShardEventDataset):
         (fragment first / last points), or kind names. With ``step`` loaded
         they are step's second row-space (``keypoint``, ``keypoint_*``),
         moved by step's geometric transforms with ``coord``; otherwise a part
-        ``keypoint``.
+        ``keypoint``. ``keypoint_nominal`` / ``keypoint_volume`` /
+        ``keypoint_valid``: the same point in the hits' nominal drift frame
+        (needs pysupera 4.3 label files; older ones raise).
     le_is_stuff : bool
         Low-energy scatters are stuff, as in PILArNet: -1 in
         ``instance_fragment`` where the motif is le, in ``instance_particle``
