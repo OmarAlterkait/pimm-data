@@ -485,6 +485,9 @@ _GRID_WIRE = dict(num_wires=(200, 200, 160), num_time_steps=300)
 _GRID_PIXEL = dict(n_pixels=(120, 120), num_time_steps=300)
 _WIRE_PLANES = ('U', 'V', 'Y')
 _HALF = 2160.0
+#: the label file's nominal drift frame: velocity (mm/ns) and, per volume,
+#: the drift direction (-1 toward x_min for even volumes, +1 for odd)
+PRODUCTION_VELOCITY_MM_NS = 1.6e-3
 
 #: (pdg, sem_type) of the fragment rows 0-5 of every synthetic event. Rows
 #: 0-2 head instances; fragments 3, 4 belong to instance 0 and 5 to 1 (5 is
@@ -645,6 +648,29 @@ def _volume_ranges(n_volumes):
     for v in range(n_volumes):
         ranges[v] = ((edges[v], edges[v + 1]), (-_HALF, _HALF), (-_HALF, _HALF))
     return ranges
+
+
+def nominal_position(p4, n_volumes):
+    """pysupera 4.3's nominal columns for (n, 4) points (x, y, z mm, t ns)
+    in the fixture's volumes: position ``x - drift_direction * v * t`` (NaN
+    unless the status is 0), volume (-1: none, half-open ranges) and status
+    (0 ok, 1 outside every volume, 2 no position)."""
+    p4 = np.asarray(p4, np.float64).reshape(-1, 4)
+    ranges = _volume_ranges(n_volumes)
+    fin = np.isfinite(p4[:, :3]).all(axis=1)
+    vol = np.full(len(p4), -1, np.int64)
+    for v in range(n_volumes):
+        with np.errstate(invalid='ignore'):
+            inside = ((p4[:, :3] >= ranges[v, :, 0])
+                      & (p4[:, :3] < ranges[v, :, 1])).all(axis=1)
+        vol[fin & inside & (vol < 0)] = v
+    status = np.where(~fin, 2, np.where(vol < 0, 1, 0))
+    dd = np.where(vol % 2 == 0, -1.0, 1.0)
+    nom = p4[:, :3].copy()
+    nom[:, 0] -= dd * PRODUCTION_VELOCITY_MM_NS * p4[:, 3]
+    nom[status != 0] = np.nan
+    return (nom.astype(np.float32), vol.astype(np.int8),
+            status.astype(np.int8))
 
 
 def _dprod(f, ids, job, job_event):
@@ -845,6 +871,10 @@ def _production_event(rng, readout, n_volumes, n_groups, grid):
               'end_mom'):
         particles[k] = (rng.normal(size=(P, 4)) * 100).astype(np.float32)
     particles.update(pos)
+    for which in ('first', 'last'):
+        (particles[f'{which}_pos_nominal'], particles[f'{which}_volume'],
+         particles[f'{which}_status']) = nominal_position(
+            pos[f'{which}_pos'], n_volumes)
     vx = rng.normal(size=(2, 4)) * 100
     interactions = {
         'interaction_id': np.arange(2, dtype=np.int32),
@@ -857,5 +887,7 @@ def _production_event(rng, readout, n_volumes, n_groups, grid):
         'part_end': np.array([2, 3], np.int32),
         'reaction': np.array(['CC', 'NC'], dtype=object),
     }
+    (interactions['vertex_nominal'], interactions['vertex_volume'],
+     interactions['vertex_status']) = nominal_position(vx, n_volumes)
     return dict(steps=steps, volumes=volumes, particles=particles,
                 interactions=interactions)

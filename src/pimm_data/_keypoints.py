@@ -45,6 +45,20 @@ Rows (one per keypoint), in the part that hosts them:
                      points' ``instance_interaction``
 ``keypoint_mom``     (K, 3) momentum at that point, MeV/c (NaN for a vertex;
                      a ``_geometry`` direction: rotations and flips turn it)
+``keypoint_nominal`` (K, 3) the same point in the readout's nominal drift
+                     frame, mm: where the hits put it
+                     (``x - drift_direction * v * t``; pysupera 4.3's
+                     ``*_pos_nominal`` / ``vertex_nominal``). Not a
+                     ``_geometry`` column: step's transforms leave it.
+                     NaN where not valid
+``keypoint_volume``  (K, 1) the volume of the true position (-1: none). A
+                     particle crossing the cathode has its first and last
+                     points in different volumes, about 2 v t apart in the
+                     nominal frame: match a keypoint to hits of its volume
+``keypoint_valid``   (K, 1) bool: pysupera's status is ok (0); false for a
+                     point outside every volume or without a position
+
+The nominal columns need pysupera format 4.3; an older label file raises.
 
 Hosted in ``step`` they are a second row-space (``step_keypoint_offset``):
 point subsampling and crops leave them, and the ids are in the points' id
@@ -57,6 +71,10 @@ columns, ``coord`` for ``keypoint``.
 import numpy as np
 
 from . import _resolve
+
+#: pysupera's status of a nominal position: 0 ok (1 outside every volume,
+#: 2 no position, 3 no readout geometry)
+STATUS_OK = 0
 
 KINDS = ('particle_first', 'particle_last', 'vertex', 'fragment_first',
          'fragment_last')
@@ -108,7 +126,22 @@ def _object_points(part, which, level, le_is_stuff):
         sel &= (np.asarray(part['pid']) != _resolve.PID_NAMES.index('le')) \
             if level == 'particle' else (np.asarray(part['is_le']) == 0)
     r = np.flatnonzero(sel)
-    return r, pos[r], mom[r, :3]
+    nom, vol, st = _nominal(part, f'{which}_pos_nominal', f'{which}_volume',
+                            f'{which}_status')
+    return r, pos[r], mom[r, :3], (nom[r], vol[r], st[r])
+
+
+def _nominal(table, pos, volume, status):
+    """pysupera 4.3's nominal-frame columns of a table; raises without them
+    (a label file older than 4.3)."""
+    missing = [c for c in (pos, volume, status) if c not in table]
+    if missing:
+        raise ValueError(
+            f"pysupera label file without {missing}: keypoints need the "
+            "nominal-frame columns of pysupera format 4.3; re-run pysupera")
+    return (np.asarray(table[pos], np.float64).reshape(-1, 3),
+            np.asarray(table[volume], np.int64),
+            np.asarray(table[status], np.int64))
 
 
 def build(data, kinds, le_is_stuff=True):
@@ -116,6 +149,7 @@ def build(data, kinds, le_is_stuff=True):
     ``particle`` / ``interaction`` tables. Empty (K = 0) without them."""
     part, inter = data.get('particle'), data.get('interaction')
     pos, t, kind, prt, frg, itr, mom = [], [], [], [], [], [], []
+    nom, vol, ok = [], [], []
     if part is not None:
         _resolve.add_vocabulary(data)
         p_inter = np.asarray(part['interaction'])
@@ -123,7 +157,11 @@ def build(data, kinds, le_is_stuff=True):
             if k == 'vertex':
                 continue
             level, which = k.split('_')
-            r, p, m = _object_points(part, which, level, le_is_stuff)
+            r, p, m, (pn, pv, ps) = _object_points(part, which, level,
+                                                   le_is_stuff)
+            nom.append(pn)
+            vol.append(pv)
+            ok.append(ps == STATUS_OK)
             pos.append(p[:, :3])
             t.append(p[:, 3] / 1000.0)
             kind.append(np.full(len(r), KINDS.index(k)))
@@ -144,6 +182,11 @@ def build(data, kinds, le_is_stuff=True):
         frg.append(np.full(n, -1))
         itr.append(np.arange(n))
         mom.append(np.full((n, 3), np.nan))
+        vn, vv, vs = _nominal(inter, 'vertex_nominal', 'vertex_volume',
+                              'vertex_status')
+        nom.append(vn)
+        vol.append(vv)
+        ok.append(vs == STATUS_OK)
     cat = lambda xs, shape, dt: (np.concatenate(xs).reshape(shape).astype(dt)
                                  if xs else np.zeros((0,) + shape[1:], dt))
     return {
@@ -154,6 +197,9 @@ def build(data, kinds, le_is_stuff=True):
         'keypoint_fragment': cat(frg, (-1, 1), np.int32),
         'keypoint_interaction': cat(itr, (-1, 1), np.int32),
         'keypoint_mom': cat(mom, (-1, 3), np.float32),
+        'keypoint_nominal': cat(nom, (-1, 3), np.float32),
+        'keypoint_volume': cat(vol, (-1, 1), np.int32),
+        'keypoint_valid': cat(ok, (-1, 1), bool),
     }
 
 
@@ -173,7 +219,8 @@ def attach(data, cols, host):
     sub.update(cols)
     ok = f'{host}_keypoint_offset'
     roles = sub.setdefault('_roles', {})
-    for k in ('keypoint', 'keypoint_t0_us', 'keypoint_kind', 'keypoint_mom'):
+    for k in ('keypoint', 'keypoint_t0_us', 'keypoint_kind', 'keypoint_mom',
+              'keypoint_nominal', 'keypoint_volume', 'keypoint_valid'):
         roles[k] = ('instance', ok)
     roles['keypoint_particle'] = ('label', 'instance_particle', ok)
     roles['keypoint_fragment'] = ('label', 'instance_fragment', ok)

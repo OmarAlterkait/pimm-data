@@ -80,7 +80,9 @@ vertex (`'all'`), fragment first / last (`'fragment'`). A fragment row that head
 an instance holds the instance's point, so a head fragment has a fragment
 keypoint only when its instance has no other non-LE fragment.
 `keypoint_fragment` is the fragment row (the id space of `instance_fragment`),
-`keypoint_particle` its instance.
+`keypoint_particle` its instance. `keypoint_nominal`, `keypoint_volume` and
+`keypoint_valid` give each point in the hits' nominal drift frame (pysupera
+4.3 label files; older ones raise): `docs/LABELS.md`.
 
 ## Options
 

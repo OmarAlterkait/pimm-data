@@ -1,6 +1,8 @@
 """Keypoints (``keypoints=``): pysupera's points, in 3D, carried correctly.
 
-- they are the label tables' own values (particle first / last, vertex);
+- they are the label tables' own values (particle first / last, vertex),
+  in the detector frame and in the nominal drift frame of the hits, with
+  their volume and validity; a label file without the nominal columns raises;
 - step's geometric transforms move them with ``coord``, and turn their
   momenta like vectors; subsampling and crops leave them;
 - collate gives a keypoint's object the same id as that object's points;
@@ -14,10 +16,12 @@ import pytest
 from pimm_data import JAXTPCDataset, collate_fn, split_event
 from pimm_data._keypoints import KINDS
 from pimm_data.transform import Compose
-from pimm_data.testing import SUPERA_INSTANCE_OF
+from pimm_data.testing import (SUPERA_INSTANCE_OF, make_production_sample,
+                               nominal_position)
 
 KP = ('keypoint', 'keypoint_t0_us', 'keypoint_kind', 'keypoint_particle',
-      'keypoint_interaction', 'keypoint_mom')
+      'keypoint_interaction', 'keypoint_mom', 'keypoint_nominal',
+      'keypoint_volume', 'keypoint_valid')
 
 
 @pytest.fixture(scope='module')
@@ -56,6 +60,84 @@ def test_keypoints_are_the_tables_values(files):
         assert (s['keypoint_particle'][m] == -1).all()
         np.testing.assert_array_equal(s['keypoint_interaction'][m, 0],
                                       np.arange(len(it['x'])))
+
+
+def test_nominal_keypoints_are_the_tables_values(files, jaxtpc_is_synthetic):
+    """keypoint_nominal / _volume / _valid are pysupera's *_pos_nominal,
+    *_volume, *_status == 0 of the same rows; NaN where not valid. On the
+    fixture also x - drift_direction * v * t of the physical point."""
+    ds = _ds(files, labels='all', keypoints='all')
+    n_valid = 0
+    for i in range(len(ds)):
+        x = ds.get_data(i)
+        s, p, it = x['step'], x['particle'], x['interaction']
+        kind = s['keypoint_kind'][:, 0]
+        for k, (nom, vol, st) in (
+                (0, ('first_pos_nominal', 'first_volume', 'first_status')),
+                (1, ('last_pos_nominal', 'last_volume', 'last_status')),
+                (KINDS.index('vertex'),
+                 ('vertex_nominal', 'vertex_volume', 'vertex_status'))):
+            m = kind == k
+            t = it if k == KINDS.index('vertex') else p
+            rows = (np.arange(len(it['x'])) if t is it
+                    else s['keypoint_particle'][m, 0])
+            np.testing.assert_array_equal(s['keypoint_volume'][m, 0], t[vol][rows])
+            np.testing.assert_array_equal(s['keypoint_valid'][m, 0], t[st][rows] == 0)
+            np.testing.assert_allclose(s['keypoint_nominal'][m], t[nom][rows],
+                                       rtol=1e-6)
+        valid = s['keypoint_valid'][:, 0]
+        assert np.isnan(s['keypoint_nominal'][~valid]).all()
+        assert np.isfinite(s['keypoint_nominal'][valid]).all()
+        assert (s['keypoint_volume'][valid, 0] >= 0).all()
+        n_valid += valid.sum()
+        if jaxtpc_is_synthetic:
+            p4 = np.concatenate([s['keypoint'], s['keypoint_t0_us'] * 1000], 1)
+            want, wv, _ = nominal_position(p4, 2)
+            np.testing.assert_allclose(s['keypoint_nominal'][valid], want[valid],
+                                       rtol=1e-5, atol=1e-3)
+            np.testing.assert_array_equal(s['keypoint_volume'][valid, 0], wv[valid])
+    assert n_valid > 0
+
+
+def test_step_transforms_leave_nominal_keypoints(files):
+    """The nominal frame is the hits', not step's: step's geometric
+    transforms move ``keypoint``, never ``keypoint_nominal``."""
+    x = _ds(files, keypoints='all').get_data(0)
+    s = x['step']
+    before = {k: s[k].copy() for k in ('keypoint', 'keypoint_nominal',
+                                       'keypoint_volume', 'keypoint_valid')}
+    np.random.seed(0)
+    Compose([dict(type='Apply', on='step', transforms=[
+        dict(type='CenterShift'),
+        dict(type='RandomRotate', angle=[-1, 1], axis='z', always_apply=True),
+        dict(type='RandomFlip', p=1.0, axes=('x', 'y')),
+        dict(type='RandomScale', scale=[0.8, 1.2], anisotropic=True),
+    ])])(x)
+    for k in ('keypoint_nominal', 'keypoint_volume', 'keypoint_valid'):
+        np.testing.assert_array_equal(s[k], before[k])
+    fin = np.isfinite(before['keypoint']).all(1)
+    assert fin.any() and not np.allclose(s['keypoint'][fin], before['keypoint'][fin])
+
+
+def test_label_file_without_nominal_columns_raises(tmp_path):
+    """A pysupera label file older than 4.3 has no nominal columns:
+    keypoints= refuses it; labels= alone still reads it."""
+    import glob
+    import h5py
+    root = make_production_sample(str(tmp_path), 'wire', n_events=2, n_tasks=1)
+    for path in glob.glob(f'{root}/supera_wire/*/*/*.h5'):
+        with h5py.File(path, 'a') as f:
+            for e in f:
+                if e.startswith('entry_'):
+                    for c in ('first_pos_nominal', 'last_pos_nominal',
+                              'first_volume', 'last_volume', 'first_status',
+                              'last_status'):
+                        del f[e]['particles'][c]
+                    for c in ('vertex_nominal', 'vertex_volume', 'vertex_status'):
+                        del f[e]['interactions'][c]
+    _ds(root, labels='all').get_data(0)
+    with pytest.raises(ValueError, match='format 4.3'):
+        _ds(root, keypoints='all').get_data(0)
 
 
 @pytest.mark.parametrize('le_is_stuff,rows', [(True, [1, 3, 4]),
