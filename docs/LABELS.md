@@ -108,13 +108,28 @@ Each row: `keypoint` (K, 3), `keypoint_t0_us`, `keypoint_kind` (index into
 `keypoint_mom` (MeV/c; NaN for a vertex). With `le_is_stuff`, LE objects (no id
 on points) have none.
 
+The same point in the readout's **nominal drift frame**, where the hits put it
+(pysupera format 4.3's `*_pos_nominal`, `vertex_nominal`):
+
+- `keypoint_nominal` (K, 3), mm: `x - drift_direction * v * t`, y and z
+  unchanged. NaN where not valid.
+- `keypoint_volume` (K, 1): the volume of the true position (-1: none).
+- `keypoint_valid` (K, 1) bool: pysupera's status is ok (0). False for a point
+  outside every volume or without a position.
+
+Match a keypoint against hits of its own volume: a particle that crosses the
+cathode has its first and last points in different volumes, about 2 v t apart
+in the nominal frame. A label file older than 4.3 has no nominal columns and
+`keypoints=` raises on it.
+
 - **Not recomputed from steps**: they are pysupera's.
 - **3D only.** A readout-space keypoint depends on the detector simulation's
   geometry and drift; that projection belongs to the simulation.
 - **Hosted with step.** With `step` loaded, keypoints are step's second
   row-space (`Collect(..., offset_keys_dict=dict(offset='coord',
   keypoint_offset='keypoint'))` emits `step_keypoint_offset`). Step's geometric
-  transforms move `keypoint` with `coord` and turn `keypoint_mom` like a vector.
+  transforms move `keypoint` with `coord` and turn `keypoint_mom` like a vector;
+  they leave `keypoint_nominal` (the hits' frame, not step's).
   Point subsampling, voxelizing and crops leave keypoints alone. Without step
   they are a part of their own, `keypoint`.
 - **One object, one id.** Instance ids have the role `('label', space, ok)`:
