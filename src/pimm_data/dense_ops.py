@@ -33,11 +33,9 @@ import torch
 # decorrelate the per-component torch RNG streams from each other (and so a
 # numpy-coherent run and a torch-coherent run never share a draw). Masked to 63
 # bits so they don't fight the 63-bit seed mask in manual_seed.
-# The incoherent/coherent seed salts moved to helix with the forward model that
-# derives noise from them (helix/tpc/dense_ops.py). They had zero references
-# here after the move, and a dead copy of a constant that DETERMINES A NOISE
-# REALISATION is the kind of thing that gets picked up years later and quietly
-# disagrees with the live one.
+# The incoherent/coherent seed salts live in pimm_data.noise (the verbatim copy
+# of helix's model), not here: one live copy of a constant that DETERMINES A
+# NOISE REALISATION, never a dead one that quietly disagrees with it.
 
 
 # NOTE: helix/tpc/dense_ops.py carries an identical copy. That duplication is
