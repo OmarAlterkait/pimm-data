@@ -45,7 +45,7 @@ where = ["src"]
 # pimm_data.noise.DEFAULT_SERIES_SPECTRUM, which is helix's now. helix ships the
 # byte-identical file as helix/tpc/data/noise_spectrum.npz.
 [tool.setuptools.package-data]
-"pimm_data" = ["data/*.json"]
+"pimm_data" = ["data/*.json", "data/*.npz"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

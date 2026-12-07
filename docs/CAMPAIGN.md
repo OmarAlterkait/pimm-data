@@ -1,13 +1,12 @@
 # Challenge campaign — dataset × task → config
 
-> **Boundary note (2026-09-13).** Where this document places the LArTPC forward
-> model — `AddNoise`, `Digitize`, the noise spectrum, `add_intrinsic_noise` — in
-> pimm-data, that is no longer true. Those moved to **helix** (pimm-data
-> `b592600` / helix `8075a53`): pimm-data keeps `densify`, which every detector
-> family needs, and gave up the physics only one family applies. The transform
-> registry raises on duplicate registration, so the two packages are lockstep.
-> See helix `docs/ARCHITECTURE.md` §3. The design reasoning below is kept as
-> written; only the ownership changed.
+> **Noise (2026-12).** The wire noise model and the ADC are in pimm-data:
+> `pimm_data.noise` (a verbatim copy of helix `helix/tpc/noise.py`, which helix
+> pins equal) and the batch transforms `AddNoise` / `Digitize`
+> (`pimm_data.detector_transforms`). `sensor_tail(noise=True)` is the dense tail; the
+> batch carries the clean planes (`dense`) and the noisy, digitized ones
+> (`noisy`). helix keeps its own copy of the model for its corpus build and does
+> not register these transforms (the registry raises on a duplicate name).
 
 The single cross-dataset matrix of the ML **challenges** we care about and the
 data-layer recipe each needs. It consolidates the two per-detector task tables
@@ -51,7 +50,7 @@ Every challenge is `Dataset(modalities=…, labels=…) → transforms → Colle
 | 3D self-supervised (SSL) | `('step',)` | — | `MultiCrop` (global/local) | `global`/`local`: coord/origin_coord/feat | `configs/jaxtpc/ssl_step.py` | recipe ✓ |
 | Interaction grouping | `('step',)` | `('instance_interaction',)` | `GridSample` | `step`: coord/instance_interaction | — | planned |
 | Raw-readout SSL | `('sensor',)` | — | `MultiCrop` (no geom aug — index space) | `global`/`local`: coord/feat | `configs/jaxtpc/ssl_sensor.py` | recipe ✓ |
-| Sensor dense (densify + noise on GPU) | `('sensor',)` | — | ONE transform list, split at `Collect`: worker Collects sparse COO; post-collate tail (`ToDevice`→`Densify`→`AddNoise`→`Digitize`) = `dataset.batch_transform`, run on GPU | `sensor`: wire/time/value/plane_gid → `sensor_dense {gid:(B,W,T)}` | `tests/test_loader.py` (helix: `build_sensor_gpu_stages`) | ✓ |
+| Sensor dense (densify + noise on GPU) | `('sensor',)` | — | ONE transform list, split at `Collect`: worker Collects sparse COO; post-collate tail `sensor_tail(noise=True)` (`ToDevice`→`Densify`→`AddNoise`→`Digitize`) = `dataset.batch_transform`, run on GPU | `sensor`: wire/time/value/plane_gid → `dense {gid:(B,W,T)}` clean + `noisy` | `tests/test_sensor_noise.py` | ✓ |
 | Panoptic on hits (2D) | `('hits',)` | as for step | `GridSample` | `hits`: coord + those keys | — | planned |
 | step <-> hits matching | `('step','hits')` | — | per-modality `Apply` | `step`/`hits`: coord/group, `step`: qs, `group` part | — | planned |
 | sensor → step inverse problem | `('step','sensor')` | optional, on step | per-modality `Apply` | `sensor` in, `step` target | — | planned |
