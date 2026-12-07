@@ -15,6 +15,10 @@ Use (PYTHONPATH=<pimm-data>/examples/doraemon, or copy this file next to your co
     img = dataset('pixel', modalities=('sensor',), labels=('pysupera',),
                   sensor_group=True)
 
+    # wire sensor as dense planes on the GPU, clean ('dense') and with the
+    # detector noise and the ADC ('noisy'); batches from pimm_data.EventLoader
+    noisy = dataset('wire', modalities=('sensor',), labels=None, noise=True)
+
 Layout, labels, keypoints, examples and known issues: examples/doraemon/README.md and
 docs/DORAEMON.md in the pimm-data repo.
 
@@ -25,7 +29,9 @@ DORAEMON_ROOT.
 """
 import os
 
-from pimm_data import JAXTPCDataset, campaign_tasks
+from pimm_data import JAXTPCDataset, campaign_tasks, sensor_tail
+from pimm_data import load_plane_registry
+from pimm_data.detector_transforms import DEFAULT_GEOM
 
 ROOT = os.environ.get(
     'DORAEMON_ROOT',
@@ -43,13 +49,43 @@ def split_tasks(readout='wire', split='all'):
     return {'train': t[:-N_VAL], 'val': t[-N_VAL:], 'all': t}[split]
 
 
-def dataset(readout='wire', modalities=('step',), labels='all', split='all', **kw):
+SENSOR_KEYS = ('wire', 'time', 'value', 'plane_gid')
+
+
+def dataset(readout='wire', modalities=('step',), labels='all', split='all',
+            dense=False, noise=False, device='cuda', **kw):
     """JAXTPCDataset over this production. readout: 'wire' or 'pixel'. modalities:
     any of 'step', 'hits', 'sensor'. labels: 'all', a level ('pysupera', 'fragment',
     'particle', 'interaction'), keys, or None. kw goes to JAXTPCDataset (transform,
-    keypoints, volume, sensor_group, hits_on_sensor_only, ...)."""
-    return JAXTPCDataset(ROOT, readout, tasks=split_tasks(readout, split),
-                         modalities=tuple(modalities), labels=labels, **kw)
+    keypoints, volume, sensor_group, hits_on_sensor_only, ...).
+
+    dense / noise (wire sensor): batches (pimm_data.EventLoader) carry the sensor
+    as dense planes on ``device``, ``batch['dense'] = {plane_gid: (B, W, T)}``.
+    noise=True (or a dict of AddNoise arguments, e.g. dict(coh_ratio=0.35)) adds
+    ``batch['noisy']``: the same planes with the detector noise and the 12-bit
+    ADC; ``dense`` stays clean. The default transform is
+    ``Collect(part='sensor', keys=SENSOR_KEYS)``. With other modalities, pass a
+    ``transform`` ending in ``Collect(parts={'sensor': dict(keys=SENSOR_KEYS),
+    ...})``: the planes are then ``sensor_dense`` / ``sensor_noisy``."""
+    tasks = split_tasks(readout, split)
+    if not (dense or noise):
+        return JAXTPCDataset(ROOT, readout, tasks=tasks, modalities=tuple(modalities),
+                             labels=labels, **kw)
+    if readout != 'wire' or 'sensor' not in modalities:
+        raise ValueError("dense / noise: the wire readout's 'sensor' modality")
+    head = kw.pop('transform', None) or [
+        dict(type='Collect', part='sensor', keys=SENSOR_KEYS)]
+    modality = 'sensor' if 'parts' in head[-1] else None
+    geom = load_plane_registry(DEFAULT_GEOM)
+    ds = JAXTPCDataset(ROOT, readout, tasks=tasks, modalities=tuple(modalities),
+                       labels=labels, transform=[*head, *sensor_tail(
+                           noise, device=device, geom=geom, modality=modality)], **kw)
+    for gid, e in ds.plane_geometry().items():        # the files' detector
+        g = geom.get(gid, {})
+        if (g.get('n_wires'), g.get('n_ticks')) != (e['n_wires'], e['n_ticks']) or \
+                ('pedestal' in e and e['pedestal'] != g.get('pedestal')):
+            raise ValueError(f"plane {gid}: the files' {e} is not {DEFAULT_GEOM}'s")
+    return ds
 
 
 if __name__ == '__main__':

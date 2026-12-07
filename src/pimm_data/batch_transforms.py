@@ -5,25 +5,24 @@ A pipeline is one ``transform`` list. Everything after its terminal ``Collect``
 is the tail, ``dataset.batch_transform``: it runs on each collated batch in the
 main process, where :class:`pimm_data.loader.EventLoader` applies it (Lightning:
 :class:`BatchTransformMixin`). Entries there are ``scope='batch'`` (``Mix3D``,
-``ToDevice``) or ``scope='any'`` (``Densify`` and helix's noise, which dispatch
-on a per-event sub-dict or a collated batch); ``Compose`` rejects anything else.
+``ToDevice``, ``AddNoise``, ``Digitize``) or ``scope='any'`` (``Densify``, which
+dispatches on a per-event sub-dict or a collated batch); ``Compose`` rejects
+anything else.
 ``ToDevice`` is the device step: what follows it runs on the device, so dense
 grids are born there and only sparse data crosses PCIe.
 
 Seeds are content-addressed per event (``blake2b(name|base_seed|epoch|rank)``), so
 the same event gets the same noise across batch position / worker / resume;
-``EventLoader`` stamps ``batch['_epoch']`` / ``_rank`` for it. The **incoherent**
-component uses a torch ``Generator`` whose CPU/CUDA streams differ, so incoherent
-realizations are device-specific (coherent uses numpy, device-independent).
-Geometry is a registry baked into the transform, not carried per-sample.
+``EventLoader`` stamps ``batch['_epoch']`` / ``_rank`` for it. The noise draws from
+torch generators on the grids' device: reproducible on one device type, not across
+devices (:mod:`pimm_data.detector_transforms`). Geometry is a registry baked into the
+transform, not carried per-sample.
 """
 
 from __future__ import annotations
 
 import hashlib
 import random
-import warnings
-
 import torch
 
 from . import dense_ops
@@ -52,25 +51,6 @@ def content_seed(event_name, base_seed=0, epoch=0, rank=0):
     payload = f"{event_name}|{int(base_seed)}|{int(epoch)}|{int(rank)}".encode()
     h = hashlib.blake2b(payload, digest_size=8).digest()
     return int.from_bytes(h, 'little') & ((1 << 63) - 1)
-
-
-def _seeds_for(batch, base_seed):
-    """Per-event content-addressed seeds from ``batch['name']`` (self-contained — no
-    runner injects them). Epoch/rank are read from optional ``batch['_epoch']`` /
-    ``batch['_rank']`` the trainer may stamp (default 0 = stable within a run)."""
-    names = batch.get('name')
-    if isinstance(names, str):
-        names = [names]
-    epoch = int(batch.get('_epoch', 0)) if not torch.is_tensor(batch.get('_epoch')) else int(batch['_epoch'])
-    rank = int(batch.get('_rank', 0)) if not torch.is_tensor(batch.get('_rank')) else int(batch['_rank'])
-    if not names:
-        warnings.warn(
-            "AddNoise: batch has no 'name' -> seeding falls back to batch position, "
-            "NOT reproducible across shuffles/epochs/runs. Ensure Collect passes "
-            "'name' through.", RuntimeWarning, stacklevel=2)
-        # length B from the dense grid is unknown here; caller passes count via name
-        return None
-    return [content_seed(nm, base_seed, epoch, rank) for nm in names]
 
 
 # ── batch transforms (after Collect; registered, scope='batch') ─────────────

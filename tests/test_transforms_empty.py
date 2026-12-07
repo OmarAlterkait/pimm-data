@@ -215,10 +215,13 @@ CASES = [
     ('ToDevice', dict(type='ToDevice', device='cpu'), 'batch'),
 ]
 
-# Registered transforms not exercised here, with the reason. Empty today: every
-# registered name has a case. (Densify's post-collate torch path needs a plane
-# registry from a detector config; its per-event path is covered above.)
-SKIPPED = {}
+# Registered transforms not exercised here, with the reason. (Densify's
+# post-collate torch path needs a plane registry from a detector config; its
+# per-event path is covered above.)
+SKIPPED = {
+    'AddNoise': 'whole dense grids, no rows to empty: tests/test_sensor_noise.py',
+    'Digitize': 'whole dense grids, no rows to empty: tests/test_sensor_noise.py',
+}
 
 
 def test_every_registered_transform_has_a_case():

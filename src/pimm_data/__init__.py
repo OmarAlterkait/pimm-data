@@ -67,9 +67,13 @@ from . import dense_ops_jax  # noqa: F401  (going to dense, jax path)
 from .batch_transforms import (
     move_to_device, content_seed, Mix3D, ToDevice, BatchTransformMixin,
 )
+from .detector_transforms import AddNoise, Digitize, sensor_tail
 from .loader import EventLoader, seed_worker
 
 __all__ = [
+    "AddNoise",
+    "Digitize",
+    "sensor_tail",
     "Registry",
     "build_from_cfg",
     "DATASETS",

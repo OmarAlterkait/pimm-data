@@ -12,8 +12,8 @@ the sensor reader surfaces), with per-plane ``n_wires``/``n_ticks``/``pedestal``
 
 The bundled JSON is a convenience default, not a commitment: ``_resolve`` takes
 any path and only falls back to ``data/``. A consumer with its own detector
-passes its own export. ``add_intrinsic_noise`` and ``digitize`` used to be named
-here; they are helix's forward model now and read the same registry from there.
+passes its own export. The noise stages (:mod:`pimm_data.detector_transforms`,
+``AddNoise`` / ``Digitize``) read ``wire_lengths`` and ``pedestal`` from it.
 """
 
 import json
