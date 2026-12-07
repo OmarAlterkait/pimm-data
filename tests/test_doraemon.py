@@ -486,6 +486,34 @@ def test_entry_gap(sample, tmp_path):
             np.testing.assert_array_equal(x[part]['coord'], y[part]['coord'])
 
 
+@pytest.mark.parametrize('ro', ['wire', 'pixel'])
+def test_two_entry_gaps(ro, tmp_path):
+    """Two skipped events, the second next to last: entry_{n-1} exists and
+    entry_{n} does not (n = rows), as in a file without gaps. The entries
+    must still be read by their own numbers."""
+    n_in, drop = 5, (1, 3)
+    data = make_production_sample(str(tmp_path / 'ref'), ro, n_events=n_in,
+                                  n_tasks=1, merge=MERGE)
+    copy = _copy(data, tmp_path)
+    task0 = production_task(0, MERGE)
+    pf = production_files(copy, ro)
+    for m in ('sensor', 'hits', 'step_deposit', 'label'):
+        for path in pf[m]:
+            with h5py.File(path, 'r+') as f:
+                for k in sorted(drop, reverse=True):
+                    _drop_entry(f, k)
+    mods = ('step', 'hits', 'sensor')
+    ref = JAXTPCDataset(data, ro, modalities=mods, labels='all', tasks=task0)
+    ds = JAXTPCDataset(copy, ro, modalities=mods, labels='all', tasks=task0)
+    assert len(ref) == n_in
+    kept = [j for j in range(n_in) if j not in drop]
+    assert len(ds) == len(kept)
+    for i, j in enumerate(kept):
+        x, y = ds.get_data(i), ref.get_data(j)
+        for part in mods:
+            np.testing.assert_array_equal(x[part]['coord'], y[part]['coord'])
+
+
 def test_dprod_events_must_be_in_entry_order(sample, tmp_path):
     ro, data = sample
     copy = _copy(data, tmp_path)
