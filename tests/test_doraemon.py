@@ -486,10 +486,31 @@ def test_entry_gap(sample, tmp_path):
             np.testing.assert_array_equal(x[part]['coord'], y[part]['coord'])
 
 
-def test_dprod_events_must_be_in_entry_order(sample, tmp_path):
+def test_legacy_sorted_events_in_entry_order(sample, tmp_path):
+    ro, data = sample
+    copy = _copy(data, tmp_path)
+    pf = production_files(copy, ro)
+    for modality in ('sensor', 'hits', 'step_deposit', 'label'):
+        for path in pf[modality]:
+            with h5py.File(path, 'r+') as f:
+                f['dprod/events'].attrs['order'] = 'sorted'
+    kw = dict(modalities=('step', 'hits', 'sensor'), labels='all')
+    ref, ds = JAXTPCDataset(data, ro, **kw), JAXTPCDataset(copy, ro, **kw)
+    assert len(ds) == len(ref)
+    for i in range(len(ds)):
+        x, y = ds.get_data(i), ref.get_data(i)
+        for part in ('step', 'hits', 'sensor'):
+            np.testing.assert_array_equal(x[part]['coord'], y[part]['coord'])
+            np.testing.assert_array_equal(x[part]['energy'], y[part]['energy'])
+
+
+def test_dprod_sorted_events_reject_reordered_rows(sample, tmp_path):
     ro, data = sample
     copy = _copy(data, tmp_path)
     with h5py.File(production_files(copy, ro)['hits'][0], 'r+') as f:
-        f['dprod/events'].attrs['order'] = 'sorted'
-    with pytest.raises(ValueError, match="order='file'"):
+        ev = f['dprod/events']
+        ev.attrs['order'] = 'sorted'
+        for col in ('event_id', 'job_id', 'job_event'):
+            ev[col][:] = ev[col][:][::-1]
+    with pytest.raises(ValueError, match='legacy sorted index does not match'):
         JAXTPCDataset(copy, ro, modalities=('hits',))

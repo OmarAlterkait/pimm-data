@@ -41,8 +41,10 @@ def _dprod_table(f):
     """``/dprod/events`` (``event_id``, ``job_id``, ``job_event``) and the
     entry number of each row, or None without it.
 
-    The rows must be in entry order (``order='file'``): row k is the k-th
-    entry. A file whose entries have no gap (``entry_0`` .. ``entry_{n-1}``)
+    The rows must be in entry order: row k is the k-th entry. Legacy
+    ``order='sorted'`` files are accepted only after checking every row's
+    identity against the entry attributes. For ``order='file'``, a file
+    whose entries have no gap (``entry_0`` .. ``entry_{n-1}``)
     is read without listing its keys; one with a gap (an event JAXTPC
     skipped) lists them, and its entry count must equal the rows."""
     try:
@@ -53,6 +55,25 @@ def _dprod_table(f):
         return None
     order = ev.attrs.get('order', b'')
     order = order.decode() if isinstance(order, bytes) else str(order)
+    if order == 'sorted':
+        # Legacy Doraemon writers used this tag even when index rows were
+        # already in entry order. Accept only after checking every identity.
+        entries = np.array(sorted(event_number(k) for k in f.keys()
+                                  if k.startswith('entry_') and is_event_key(k)),
+                           dtype=np.int64)
+        n = len(entries)
+        if any(a.ndim != 1 or len(a) != n for a in table.values()):
+            raise ValueError(f"{f.filename}: legacy sorted index lengths disagree")
+        if len(np.unique(table['event_id'])) != n:
+            raise ValueError(f"{f.filename}: duplicate legacy event IDs")
+        for row, entry in enumerate(entries):
+            attrs = f[f'entry_{entry:06d}'].attrs
+            for col, values in table.items():
+                if col not in attrs or int(attrs[col]) != int(values[row]):
+                    raise ValueError(f"{f.filename}: legacy sorted index does not "
+                                     f"match entry {entry} column {col}")
+        table['entries'] = entries
+        return table
     if order != 'file':
         raise ValueError(f"{f.filename}: /dprod/events order={order!r}; its "
                          "rows must be the entries in order (order='file')")
