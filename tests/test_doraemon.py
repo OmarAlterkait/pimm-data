@@ -59,7 +59,8 @@ def _raw(ds, i):
 
 
 def test_steps_join_step_deposit(sample):
-    ds = _ds(sample, modalities=('step',), labels='all', in_window_only=False)
+    ds = _ds(sample, modalities=('step',), labels='all', in_window_only=False,
+             step_truth=True)
     assert len(ds) == N_EVENTS * N_TASKS
     merged = 0
     for i in range(len(ds)):
@@ -67,31 +68,41 @@ def test_steps_join_step_deposit(sample):
         s = x['step']
         eid, st, sd = _raw(ds, i)
         np.testing.assert_array_equal(s['coord'], st['positions'][()])
-        np.testing.assert_array_equal(s['track_id'][:, 0], st['track_id'][()])
+        # truth through mctruth steps/step_row: the step file has no track ids
+        assert 'track_id' not in st and 'p' not in st
+        tr = h5py.File(st.file.filename.replace('_step.h5', '_mctruth.h5'), 'r')[
+            f'{st.name}/steps']
+        row = tr['step_row'][()]
+        np.testing.assert_array_equal(s['track_id'][row, 0], tr['track_id'][()])
+        np.testing.assert_array_equal(s['p'][row, 0], tr['p'][()])
+        assert s['_roles']['track_id'] == ('label', 'track')
         base = 0
         seen = np.zeros(len(s['coord']), bool)
         for v in sorted(int(k.split('_')[1]) for k in sd if k.startswith('volume_')):
             g = sd[f'volume_{v}']
             rows = np.cumsum(g['step_index'][()].astype(np.int64))
-            runs = g['group_runs'][()].astype(np.int64)
+            n_groups = int(g.attrs['n_groups'])
             np.testing.assert_array_equal(s['volume_id'][rows, 0], v)
-            np.testing.assert_array_equal(
-                s['group'][rows], base + np.repeat(np.arange(len(runs)), runs))
+            np.testing.assert_array_equal(s['group'][rows],
+                                          base + g['group'][()].astype(np.int64) - 1)
+            # groups numbered by first row (step-file order = position order)
+            if len(rows):
+                _, first = np.unique(g['group'][()], return_index=True)
+                assert np.all(np.diff(first) > 0)
             np.testing.assert_allclose(s['charge'][rows, 0], g['charge'][()])
             np.testing.assert_array_equal(s['in_window'][rows, 0],
                                           g['in_window'][()] != 0)
-            base += len(runs)
+            base += n_groups
             seen[rows] = True
         assert (~seen).sum() == sum(PRODUCTION_OUTSIDE)
         assert (s['volume_id'][~seen] == -1).all() and (s['group'][~seen] == -1).all()
         assert np.isnan(s['charge'][~seen]).all()
         assert (s['instance_particle'][~seen] == -1).all()
         assert len(x['group']['volume']) == base
-        # the volumes' rows interleave in the step file (Geant4 order)
-        v = s['volume_id'][:, 0]
-        inside = v[v >= 0]
-        if len(np.unique(inside)) > 1:      # not with one volume empty
-            assert (np.diff(inside) != 0).sum() > len(np.unique(inside)) - 1
+        # the step file is in position order (the order edep-sim writes)
+        from pimm_data.testing import _position_order
+        o = _position_order(s['coord'], st['t'][()], st['de'][()])
+        np.testing.assert_array_equal(o, np.arange(len(o)))
         # a group's steps carry one track: the fragment's own, or one it merged
         ok = s['group'] >= 0
         fr = x['group']['fragment'][s['group'][ok]]
@@ -109,12 +120,15 @@ def test_steps_join_step_deposit(sample):
 def test_hits_decode_and_labels(sample):
     ro = sample[0]
     ds = _ds(sample, modalities=('hits',), labels='all')
+    assert ds.corr_reader is not None
     coords = ('py', 'pz', 'time') if ro == 'pixel' else ('wire', 'time')
     for i in range(len(ds)):
         x = ds.get_data(i)
         h = x['hits']
         fi, num = ds.hits_reader.locate(i)
         ev = h5py.File(ds.hits_reader.h5_files[fi], 'r')[f'entry_{num:06d}']
+        cf, cnum = ds.corr_reader.locate(i)
+        corr = h5py.File(ds.corr_reader.h5_files[cf], 'r')[f'entry_{cnum:06d}']
         base, b = {}, 0
         for v in sorted(int(k.split('_')[1]) for k in ev):
             base[v] = b
@@ -126,7 +140,9 @@ def test_hits_decode_and_labels(sample):
             n = g['group_sizes'][()].astype(np.int64)
             cells.append(np.stack([np.repeat(g[f'group_center_{c}'][()], n)
                                    + g[f'offset_{c}'][()] for c in coords], 1))
-            groups.append(np.repeat(g['group_ids'][()] - 1, n) + base[v])
+            assert 'group_ids' not in g
+            groups.append(np.repeat(corr[f'volume_{v}/{pk}/group'][()].astype(np.int64) - 1, n)
+                          + base[v])
             charge.append(g['charge'][()] * g['charge'].attrs['scale_factor'])
         np.testing.assert_array_equal(h['coord'], np.concatenate(cells))
         np.testing.assert_array_equal(h['group'], np.concatenate(groups))
@@ -204,17 +220,22 @@ def test_in_window_only_and_volume(sample):
         assert (c['step']['group'] < len(c['group']['volume'])).all()
 
 
-def test_step_and_hits_share_groups_without_labels(sample):
+def test_hits_reach_groups_only_through_corr(sample):
+    # without labels the files read link nothing: hits carry their plane's
+    # block only, and the corr file is not opened
     ds = _ds(sample, modalities=('step', 'hits'), in_window_only=False)
+    assert ds.corr_reader is None
     for i in range(len(ds)):
         x = ds.get_data(i)
         assert 'particle' not in x and 'fragment' not in x['group']
+        assert 'group' not in x['hits'] and 'plane_group' in x['hits']
+    # with labels, corr gives each hit its group, one with steps
+    ds = _ds(sample, modalities=('step', 'hits'), in_window_only=False, labels='all')
+    for i in range(len(ds)):
+        x = ds.get_data(i)
         g = x['hits']['group']
         assert (g >= 0).all() and g.max() < len(x['group']['volume'])
-        # hits name groups that have steps
         assert np.isin(g, x['step']['group']).all()
-    x = _ds(sample, modalities=('hits',)).get_data(0)
-    assert (x['hits']['group'] >= 0).all()
 
 
 def test_sensor(sample):
@@ -470,7 +491,7 @@ def test_entry_gap(sample, tmp_path):
     copy = _copy(data, tmp_path)
     pf = production_files(copy, ro)
     task0 = production_task(0, MERGE)
-    for m in ('sensor', 'hits', 'step_deposit', 'label'):
+    for m in ('sensor', 'hits', 'step_deposit', 'corr', 'label'):
         for path in pf[m]:
             if task0 in path:
                 with h5py.File(path, 'r+') as f:
@@ -497,7 +518,7 @@ def test_two_entry_gaps(ro, tmp_path):
     copy = _copy(data, tmp_path)
     task0 = production_task(0, MERGE)
     pf = production_files(copy, ro)
-    for m in ('sensor', 'hits', 'step_deposit', 'label'):
+    for m in ('sensor', 'hits', 'step_deposit', 'corr', 'label'):
         for path in pf[m]:
             with h5py.File(path, 'r+') as f:
                 for k in sorted(drop, reverse=True):

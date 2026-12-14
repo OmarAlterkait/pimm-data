@@ -71,11 +71,22 @@ def test_dataloader_workers(jaxtpc_data_root):
 def test_physics_fields_present(jaxtpc_data_root):
     ds = make_ds(jaxtpc_data_root, modalities=('step',), include_physics=True)
     d = ds.get_data(0)
-    for key in ('dx', 'theta', 'phi', 'p', 't0_us', 'charge', 'photons'):
+    for key in ('dx', 'theta', 'phi', 't0_us', 'charge', 'photons'):
         assert d['step'][key].shape == (len(d['step']['coord']), 1)
+    # truth is not a physics input: no track id or momentum without step_truth
+    assert 'track_id' not in d['step'] and 'p' not in d['step']
     d = make_ds(jaxtpc_data_root, modalities=('step',),
                 include_physics=False).get_data(0)
     assert 'dx' not in d['step'] and 'charge' not in d['step']
+
+
+def test_step_truth(jaxtpc_data_root):
+    d = make_ds(jaxtpc_data_root, modalities=('step',), step_truth=True).get_data(0)
+    n = len(d['step']['coord'])
+    assert d['step']['track_id'].shape == (n, 1) and d['step']['p'].shape == (n, 1)
+    assert d['step']['_roles']['track_id'] == ('label', 'track')
+    with pytest.raises(ValueError, match='step_truth'):
+        make_ds(jaxtpc_data_root, modalities=('hits',), step_truth=True)
 
 
 def test_empty_modalities_raises(jaxtpc_data_root):

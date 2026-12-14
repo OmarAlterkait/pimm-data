@@ -8,8 +8,8 @@ Reader: `JAXTPCLabelReader` (pysupera's label file, `layout='label'`). Labels:
 
 - **The JAXTPC group is the unit of truth.** Both point clouds reach labels
   through it:
-  - step -> `step_deposit` (`group_runs`) -> group
-  - hit entry -> `group_ids` -> group
+  - step -> `step_deposit` (`group`) -> group
+  - hit entry -> its block (`plane_group`) -> corr (`group`, truth) -> group
 
   pysupera's answer, per group, is its fragment (`volume_V/fragment_id`, -1:
   none). Everything else is a property of that fragment, its instance or its
@@ -29,12 +29,17 @@ Reader: `JAXTPCLabelReader` (pysupera's label file, `layout='label'`). Labels:
 |---|---|---|
 | step / hits + label | supervised | `step.group` / `hits.group` -> `group.fragment` -> `particle` |
 | step / hits / sensor, no label | self-supervised | the point files alone |
-| step + hits | matching | `step.group` == `hits.group`, weighted by `step.qs`, with or without the label |
+| step + hits | matching | `step.group` == `hits.group` (through corr), weighted by `step.qs`; the target, read with the label |
 
-The group is the correspondence key that step and hits share. It is not a
-label, so pimm-data always exposes it (`step.group`, `hits.group` -> a `group`
-part). Every truth above the group (fragment, instance, PDG, kinematics,
-interaction) comes from the label file only.
+The step group (a few consecutive steps of one particle, numbered by position)
+is in the step_deposit file a model reads, so pimm-data always exposes
+`step.group`. The link from hits to it is not: the hits file numbers its groups
+per plane (`hits.plane_group`), and only the corr file (truth) says which group
+a block is, so `hits.group` exists only when corr is read (`labels=`,
+`keypoints=`, `sensor_group=`). Step↔hit and plane↔plane correspondence is
+therefore a target, never an input. Every truth above the group (fragment,
+instance, PDG, kinematics, interaction) comes from the label file only; each
+step's Geant4 track and momentum from the mctruth file (`step_truth=True`).
 
 ## How pimm-data loads it
 

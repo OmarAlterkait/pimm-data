@@ -51,10 +51,14 @@ def test_matrix(jaxtpc_data_root, mods, labels):
         for k in named:
             assert sub[k].shape == (n, 1)
         if part != 'sensor':
-            assert ('group' in sub) == grouped
-            if grouped:
+            # hits reach their group only through corr, read with labels
+            has_group = grouped if part == 'step' else labels is not None
+            assert ('group' in sub) == has_group
+            if has_group:
                 assert sub['group'].shape == (n,)
                 assert sub['_roles']['group'] == ('ref', 'group')
+            if part == 'hits':
+                assert sub['plane_group'].shape == (n, 1)
     if grouped and not labels:
         assert set(d['group']) == {'volume', '_roles'}  # nothing above it
 

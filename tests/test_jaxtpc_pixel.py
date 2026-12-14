@@ -31,23 +31,23 @@ def test_pixel_sensor_coord_is_3d(jaxtpc_pixel_data_root):
         assert set(s['sensor']['raw'][plane]) == {'py', 'pz', 'time', 'value'}
 
 
-def test_pixel_hits_coord_is_3d_with_group_id(jaxtpc_pixel_data_root):
-    ds = _ds(jaxtpc_pixel_data_root, modalities=('hits',))
+def test_pixel_hits_coord_is_3d_with_group(jaxtpc_pixel_data_root):
+    ds = _ds(jaxtpc_pixel_data_root, modalities=('hits',), labels='segment_motif')
     s = ds[0]
     assert s['hits']['readout_type'] == 'pixel'
     assert s['hits']['coord'].shape[1] == 3
     for plane in s['hits']['planes']:
         assert plane.endswith('_Pixel')
-    # group = the entry's group_id, offset into the event-wide group part
+    # group = corr's group of the entry's block, offset into the event-wide group part
     raw = ds.hits_reader.read_event(ds.data_list[0])
-    gid = np.concatenate([raw[p]['group_id'] for p in s['hits']['planes']])
-    vol = np.concatenate([np.full(len(raw[p]['group_id']),
+    corr = ds.corr_reader.read_event(ds.data_list[0])
+    gid = np.concatenate([corr[p][raw[p]['plane_group']] for p in s['hits']['planes']])
+    vol = np.concatenate([np.full(len(raw[p]['plane_group']),
                                   int(p.split('_')[1]))
                           for p in s['hits']['planes']])
     base = {v: int(np.argmax(s['group']['volume'] == v)) for v in set(vol)}
     want = gid + np.array([base[v] for v in vol], dtype=np.int64)
     np.testing.assert_array_equal(s['hits']['group'], want)
-    assert not [k for k in s['hits'] if k.startswith(('segment', 'instance'))]
 
 
 def test_pixel_volume_filter_uses_pixel_plane(jaxtpc_pixel_data_root):

@@ -1,4 +1,6 @@
-"""The group correspondence and the per-plane layout, on the synthetic sample."""
+"""The group correspondence and the per-plane layout, on the synthetic sample
+(format 4: hits are linked to the volume groups only through corr, which is
+read when labels are asked for)."""
 
 import glob
 
@@ -19,11 +21,25 @@ def _volume_of(d, on):
     return planes[d[on]['plane_id'].ravel()]
 
 
-def test_group_refs_without_labels(jaxtpc_data_root):
-    """step + hits alone: every step and hit entry references a group row of
-    its own volume (or -1: a step in no volume), and qs splits each group's
-    charge."""
+def test_without_labels_hits_carry_no_group(jaxtpc_data_root):
+    """step + hits alone: steps reference their group (a few steps of one
+    particle, visible by design); hits only their plane's block
+    (``plane_group``), nothing that links them to other planes or to steps."""
     d = make_ds(jaxtpc_data_root, ('step', 'hits'), in_window_only=False).get_data(0)
+    assert 'group' not in d['hits'] and 'plane_group' in d['hits']
+    pg, pid = d['hits']['plane_group'].ravel(), d['hits']['plane_id'].ravel()
+    for p in np.unique(pid):
+        b = np.unique(pg[pid == p])
+        np.testing.assert_array_equal(b, np.arange(len(b)))
+    assert (d['step']['group'] >= -1).all()
+
+
+def test_group_refs(jaxtpc_data_root):
+    """With labels (hence corr): every step and hit entry references a group
+    row of its own volume (or -1: a step in no volume), and qs splits each
+    group's charge."""
+    d = make_ds(jaxtpc_data_root, ('step', 'hits'), in_window_only=False,
+                labels='segment_motif').get_data(0)
     n_groups = len(d['group']['volume'])
     for on in ('step', 'hits'):
         ref = d[on]['group']
@@ -38,11 +54,12 @@ def test_group_refs_without_labels(jaxtpc_data_root):
     assert np.allclose(tot[np.unique(ref[ref >= 0])], 1.0, atol=1e-4)
 
 
-def test_groups_are_the_files_group_ids(jaxtpc_data_root):
-    """step.group = step_deposit's group runs over its step rows, hits.group =
-    the 1-based group_ids - 1; both offset by the groups of the volumes
-    before them."""
-    ds = make_ds(jaxtpc_data_root, ('step', 'hits'), in_window_only=False)
+def test_groups_are_the_files_groups(jaxtpc_data_root):
+    """step.group = step_deposit's group column - 1 over its step rows,
+    hits.group = corr's group of the entry's block - 1; both offset by the
+    groups of the volumes before them."""
+    ds = make_ds(jaxtpc_data_root, ('step', 'hits'), in_window_only=False,
+                 labels='segment_motif')
     d = ds.get_data(0)
     sd_path = ds.step_deposit_reader.h5_files[0]
     with h5py.File(sd_path, 'r') as f:
@@ -52,15 +69,16 @@ def test_groups_are_the_files_group_ids(jaxtpc_data_root):
         b = 0
         for v in vols:
             rows = np.cumsum(ev[v]['step_index'][()].astype(np.int64))
-            runs = ev[v]['group_runs'][()].astype(np.int64)
-            want[rows] = np.repeat(np.arange(len(runs)), runs) + b
-            b += len(runs)
+            want[rows] = ev[v]['group'][()].astype(np.int64) - 1 + b
+            b += int(ev[v].attrs['n_groups'])
     np.testing.assert_array_equal(d['step']['group'], want)
     assert len(d['group']['volume']) == b
-    with h5py.File(ds.hits_reader.h5_files[0], 'r') as f:
-        ev = f['entry_000000']
-        g = ev['volume_0/U']
-        ids0 = np.repeat(g['group_ids'][()], g['group_sizes'][()]) - 1
+    with h5py.File(ds.hits_reader.h5_files[0], 'r') as f, \
+            h5py.File(ds.corr_reader.h5_files[0], 'r') as c:
+        g = f['entry_000000/volume_0/U']
+        assert 'group_ids' not in g
+        m = c['entry_000000/volume_0/U/group'][()].astype(np.int64)
+        ids0 = np.repeat(m, g['group_sizes'][()]) - 1
     u0 = d['hits']['planes'].index('volume_0_U')
     np.testing.assert_array_equal(
         d['hits']['group'][d['hits']['plane_id'].ravel() == u0], ids0)
@@ -72,7 +90,7 @@ def test_a_group_holds_one_track(jaxtpc_data_root):
     """JAXTPC groups one track's steps (true on the f3_10k campaign too);
     a fragment may merge several tracks, so the track need not be the
     fragment row's own."""
-    d = make_ds(jaxtpc_data_root, ('step',), labels='all').get_data(0)
+    d = make_ds(jaxtpc_data_root, ('step',), labels='all', step_truth=True).get_data(0)
     g = d['step']['group']
     ok = g >= 0
     tr = d['step']['track_id'].ravel()[ok]
@@ -90,12 +108,14 @@ def test_a_group_holds_one_track(jaxtpc_data_root):
         d['step']['segment_motif'].ravel()[ok][own] != 4)
 
 
-def test_labels_do_not_change_the_group(jaxtpc_data_root):
+def test_labels_do_not_change_the_points(jaxtpc_data_root):
     a = make_ds(jaxtpc_data_root, ('step', 'hits')).get_data(0)
     b = make_ds(jaxtpc_data_root, ('step', 'hits'),
                 labels='segment_motif').get_data(0)
+    np.testing.assert_array_equal(a['step']['group'], b['step']['group'])
     for on in ('step', 'hits'):
-        np.testing.assert_array_equal(a[on]['group'], b[on]['group'])
+        np.testing.assert_array_equal(a[on]['coord'], b[on]['coord'])
+    np.testing.assert_array_equal(a['hits']['plane_group'], b['hits']['plane_group'])
     np.testing.assert_array_equal(a['group']['volume'], b['group']['volume'])
 
 

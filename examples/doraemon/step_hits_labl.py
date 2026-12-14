@@ -3,7 +3,7 @@
     python examples/doraemon/step_hits_labl.py [wire|pixel]
 
 Both point parts reference the same `group` rows (step.group from step_deposit, hits.group
-from the hits file: the same volume group ids), group.fragment references `particle` (a
+through the corr file, which labels= reads), group.fragment references `particle` (a
 fragment row), particle rows reference `interaction`. Collate shifts every reference by
 its target's running row count, so a batched walk (e.g. group_fragment[step_group]) works
 as in one event. Object targets come from the tables, not from the points.

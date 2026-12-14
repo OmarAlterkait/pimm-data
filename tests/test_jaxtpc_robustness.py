@@ -102,7 +102,7 @@ def test_dataset_refuses_an_event_missing_from_one_modality(tmp_path):
     with pytest.raises(ValueError, match='allow_partial'):
         JAXTPCDataset(root, 'wire', modalities=('step', 'hits'))
     ds = JAXTPCDataset(root, 'wire', modalities=('step', 'hits'),
-                       allow_partial=True)
+                       allow_partial=True, labels='segment_motif')
     assert len(ds) == 5
     for i in range(len(ds)):
         d = ds.get_data(i)
@@ -132,3 +132,18 @@ def test_reader_tolerates_dangling_shard(tmp_path):
     for i in range(len(r)):
         r.read_event(i)
     assert r._h5data[1] is None
+
+
+def test_format_3_files_are_refused(tmp_path):
+    """Format 3 (steps and groups ordered by particle) is no longer read."""
+    root = make_production_sample(str(tmp_path), 'wire', n_tasks=1)
+    with h5py.File(_files(root, 'hits')[0], 'r+') as f:
+        f['config'].attrs['format_version'] = 3
+    with pytest.raises(ValueError, match='format_version 3.*migrate_f3'):
+        JAXTPCDataset(root, 'wire', modalities=('hits',))
+    root = make_production_sample(str(tmp_path / 'b'), 'wire', n_tasks=1)
+    step = production_files(root, 'wire')['step'][0]
+    with h5py.File(step, 'r+') as f:
+        f['schema'].attrs['format_version'] = 3
+    with pytest.raises(ValueError, match='format_version 3.*migrate_f3'):
+        JAXTPCDataset(root, 'wire', modalities=('step',)).get_data(0)
