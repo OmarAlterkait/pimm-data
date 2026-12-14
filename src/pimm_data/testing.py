@@ -591,6 +591,8 @@ def make_production_sample(outdir, readout='wire', n_events=3, n_tasks=2,
                     for c in ('charge', 'photons'):
                         vg.create_dataset(c, data=d[c].astype(np.float32))
                     vg.create_dataset('in_window', data=d['in_window'])
+                    # no space charge: the drift shift is exactly 0
+                    vg.create_dataset('drift_shift', data=np.zeros((len(d['rows']), 3), np.float32))
         with h5py.File(name('hits'), 'w') as f:
             _production_config(f, readout, 'hits', n_volumes)
             for g, ev in zip(_dprod(f, ids, job, job_event), events):
@@ -673,9 +675,10 @@ def _volume_ranges(n_volumes):
 
 def nominal_position(p4, n_volumes):
     """pysupera 4.3's nominal columns for (n, 4) points (x, y, z mm, t ns)
-    in the fixture's volumes: position ``x - drift_direction * v * t`` (NaN
-    unless the status is 0), volume (-1: none, half-open ranges) and status
-    (0 ok, 1 outside every volume, 2 no position)."""
+    in the fixture's volumes: position ``x - drift_direction * v * t`` (no
+    space charge, so a zero drift shift; NaN unless the status is 0), volume
+    (-1: none, half-open ranges) and status (0 ok, 1 outside every volume, 2
+    no position)."""
     p4 = np.asarray(p4, np.float64).reshape(-1, 4)
     ranges = _volume_ranges(n_volumes)
     fin = np.isfinite(p4[:, :3]).all(axis=1)
