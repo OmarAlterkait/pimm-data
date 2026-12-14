@@ -1,10 +1,12 @@
 """
-JAXTPCHitsReader — JAXTPC's hits (``hits/``): the readout decomposed by group.
+JAXTPCHitsReader — JAXTPC's hits (``hits/``, format 4): the readout
+decomposed by group.
 
-Per entry, ``volume_V/<plane>`` (``U``, ``V``, ``Y`` or ``Pixel``):
+Per entry, ``volume_V/<plane>`` (``U``, ``V``, ``Y`` or ``Pixel``), one block
+per group of the plane, numbered per plane: block j is the plane's group j.
+Only the corr file (truth, :mod:`.jaxtpc_corr`) says which volume group (the
+``step_deposit`` and label id) a block is.
 
-``group_ids``          int32   the group of each block (1-based, the ids
-                               ``step_deposit`` and the label use)
 ``group_sizes``        uint16  cells per block
 ``group_center_<c>``   int16   the block's largest-|q| cell
 ``offset_<c>``         int8/16 per cell, from its block's centre
@@ -13,8 +15,8 @@ Per entry, ``volume_V/<plane>`` (``U``, ``V``, ``Y`` or ``Pixel``):
                                ``electron``, pixel ``electron/us``
 
 ``<c>`` is ``wire``, ``time`` (wire) or ``py``, ``pz``, ``time`` (pixel).
-Output: ``{'volume_V_<plane>': {<c>..., 'group_id', 'charge'}}``, ``group_id``
-0-based and volume-local.
+Output: ``{'volume_V_<plane>': {<c>..., 'plane_group', 'charge'}}``,
+``plane_group`` the cell's block (0-based, per plane).
 """
 
 import numpy as np
@@ -51,15 +53,15 @@ class JAXTPCHitsReader(ShardReaderBase):
     @staticmethod
     def decode_plane(g, coords):
         """cell = repeat(group_center, group_sizes) + offset; charge =
-        charge * scale_factor. Returns ``(*coords, group_id, charge)``,
-        group ids 0-based."""
+        charge * scale_factor. Returns ``(*coords, plane_group, charge)``,
+        ``plane_group`` the cell's block (0-based)."""
         sizes = g['group_sizes'][:].astype(np.int64)
         out = []
         for c in coords:
             a = np.repeat(g[f'group_center_{c}'][:].astype(np.int32), sizes)
             a += g[f'offset_{c}'][:]
             out.append(a)
-        gids = np.repeat(g['group_ids'][:].astype(np.int32) - 1, sizes)
+        gids = np.repeat(np.arange(len(sizes), dtype=np.int32), sizes)
         ch = g['charge']
         charge = ch[:].astype(np.float32)
         charge *= np.float32(ch.attrs['scale_factor'])
@@ -82,7 +84,7 @@ class JAXTPCHitsReader(ShardReaderBase):
                 if f'group_center_{coords[0]}' not in pg:
                     raise ValueError(f'{pg.name}: no group_center_{coords[0]}; '
                                      f'not a {self.readout_type} hits plane')
-                d = dict(zip(coords + ('group_id', 'charge'),
+                d = dict(zip(coords + ('plane_group', 'charge'),
                              self.decode_plane(pg, coords)))
                 if len(d['charge']) != int(pg.attrs['n_entries']):
                     raise ValueError(f"{pg.name}: {len(d['charge'])} entries, "

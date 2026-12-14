@@ -2,22 +2,30 @@
 JAXTPCDataset — the doraemon LArTPC production (dprod: edep-sim, JAXTPC,
 pysupera; ``docs/DORAEMON.md``).
 
-Per readout (wire or pixel), a campaign's ``data/`` directory holds:
+Per readout (wire or pixel), a campaign's ``data/`` directory holds (format 4;
+``docs/DORAEMON.md``):
 
-* ``edepsim/`` — every Geant4 step, one file per edep-sim job (``step``)
+* ``edepsim/`` — every Geant4 step, one ``_step.h5`` file per edep-sim job, in
+  position order and with no particle identity; beside it the job's
+  ``_mctruth.h5`` (truth: the steps' track ids and momenta, read only with
+  ``step_truth=True``)
 * ``jaxtpc_<ro>/`` — per task: ``step_deposit`` (the steps inside each volume,
   their charge, photons, JAXTPC group and in-window bits), ``hits`` (the
-  readout per group) and ``sensor`` (the readout)
+  readout per group, groups numbered per plane), ``sensor`` (the readout) and
+  ``corr`` (truth: the volume group of each hits group, read only when
+  correspondence is asked for: ``labels=``, ``keypoints=``, ``sensor_group=``)
 * ``supera_<ro>/`` — per task: pysupera's label file, read when ``labels=``
   or ``keypoints=`` is set
 
 Modalities: ``'step'``, ``'sensor'``, ``'hits'``. Returns a **nested** dict::
 
     {
-      'step':   {'coord': (N,3), 'energy': (N,1), 'track_id', 'volume_id',
-                 'group', 'in_window', 'charge', 'photons', 'qs', ...},
+      'step':   {'coord': (N,3), 'energy': (N,1), 'volume_id', 'group',
+                 'in_window', 'charge', 'photons', 'qs', ...,
+                 ['track_id', 'p']},                      # step_truth=True
       'sensor': {'coord': (M,D), 'energy': (M,1), 'plane_id', 'raw', ...},
-      'hits':   {'coord': (E,D), 'energy': (E,1), 'plane_id', 'group', ...},
+      'hits':   {'coord': (E,D), 'energy': (E,1), 'plane_id', 'plane_group',
+                 ['group'], ...},                         # group: with corr
       'group':  {'volume': (G,), ['fragment': (G,)]},
       # labels= / keypoints= only:
       'particle': {...}, 'interaction': {...},
@@ -27,6 +35,13 @@ Modalities: ``'step'``, ``'sensor'``, ``'hits'``. Returns a **nested** dict::
 ``step.group`` and ``hits.group`` reference the same ``group`` rows (JAXTPC's
 groups, event-wide); ``group.fragment`` references ``particle``. Missing
 modalities have no top-level key.
+
+What a model is given and what is truth: the points' coordinates and values,
+``step.group`` (a group is a few consecutive steps of one particle; visible by
+design) and ``hits.plane_group`` (the hits block, numbered per plane) carry no
+particle order or identity. ``hits.group`` (the link between hits, planes and
+steps), ``sensor.group``, ``step.track_id`` / ``step.p`` and everything from the
+label file are truth.
 """
 
 import logging
@@ -41,6 +56,7 @@ from .readers.jaxtpc_step_deposit import JAXTPCStepDepositReader
 from .readers.jaxtpc_sensor import JAXTPCSensorReader
 from .readers.jaxtpc_hits import COORDS, WIRE_PLANES, JAXTPCHitsReader
 from .readers.jaxtpc_label import JAXTPCLabelReader
+from .readers.jaxtpc_corr import JAXTPCCorrReader
 
 log = logging.getLogger(__name__)
 
@@ -138,8 +154,13 @@ class JAXTPCDataset(ShardEventDataset):
         ``False`` keeps every Geant4 step, and ``step.in_window`` says which
         were recorded. Only steps are selected; other modalities ignore it.
     include_physics : bool
-        Also read the steps' ``dx``, ``theta``, ``phi``, ``p``, ``t0_us``,
+        Also read the steps' ``dx``, ``theta``, ``phi``, ``t0_us``,
         ``charge``, ``photons``.
+    step_truth : bool
+        Give each step its Geant4 ``track_id`` (the particle's row in the
+        edep-sim mctruth file; ``('label', 'track')``) and ``p`` (|momentum| at
+        the start of the step, MeV/c), read from the mctruth file through
+        ``steps/step_row``. Truth, never a model input.
     hits_on_sensor_only : bool
         Drop the hits whose cell (plane and coordinates) is not a sensor
         cell. Wire hits are not gated on the sensor; pixel hits are stored
@@ -148,8 +169,10 @@ class JAXTPCDataset(ShardEventDataset):
     sensor_group : bool
         Give each sensor cell a ``group`` (``('ref', 'group')``): the group
         of the largest-|charge| hit in that cell, -1 for a cell no hit is
-        in. With ``labels=``, sensor cells are labelled through it like
-        step and hits. Reads the hits file.
+        in; equal largest |charge| (stored charges are integers): the first
+        such hit in file order (blocks in position order). With ``labels=``,
+        sensor cells are labelled through it like step and hits. Reads the
+        hits and corr files.
     allow_partial : bool
         A task missing a file, or an event missing from a file, raises by
         default; True warns and reads what every modality has.
@@ -161,7 +184,7 @@ class JAXTPCDataset(ShardEventDataset):
     """
 
     VALID_MODALITIES = ('step', 'sensor', 'hits')
-    EXTRA_READERS = ('label', 'step_deposit')
+    EXTRA_READERS = ('label', 'step_deposit', 'corr')
 
     def __init__(
         self,
@@ -177,6 +200,7 @@ class JAXTPCDataset(ShardEventDataset):
         momentum='start',
         in_window_only=True,
         include_physics=True,
+        step_truth=False,
         hits_on_sensor_only=False,
         sensor_group=False,
         transform=None,
@@ -237,15 +261,23 @@ class JAXTPCDataset(ShardEventDataset):
         # step_deposit: the steps' readout view, and every event's group
         # count (whenever groups are referenced)
         groups = bool({'step', 'hits'} & read) or sensor_group
+        # hits groups are linked to the volume groups only by corr (truth)
+        corr = 'hits' in read and (use_label or sensor_group)
         need = sorted(read) + (['step_deposit'] if groups else []) + (
-            ['label'] if use_label else [])
+            ['label'] if use_label else []) + (['corr'] if corr else [])
         missing = [m for m in need if not files.get(m)]
         if missing:
             raise ValueError(f"no {missing} files under {data_root!r} "
                              f"(readout={readout!r}, tasks={tasks!r})")
+        _require_format4(f for m in ('sensor', 'hits', 'step_deposit', 'corr')
+                         if m in need for f in files[m])
+        if step_truth and 'step' not in self._modalities:
+            raise ValueError("step_truth= adds truth to steps; modalities="
+                             f"{self._modalities} has no 'step'")
 
         self.step_reader = self.step_deposit_reader = None
         self.sensor_reader = self.hits_reader = self.label_reader = None
+        self.corr_reader = None
         if volume is not None:
             planes = ([f'volume_{volume}_Pixel'] if readout == 'pixel' else
                       [f'volume_{volume}_{p}' for p in WIRE_PLANES])
@@ -255,7 +287,7 @@ class JAXTPCDataset(ShardEventDataset):
             # step_deposit pairs with the task; each of its entries names the
             # edep-sim job and entry that hold the event's steps
             self.step_reader = EdepSimStepReader(
-                files['step'], include_physics=include_physics)
+                files['step'], include_physics=include_physics, truth=step_truth)
         if groups:
             self.step_deposit_reader = JAXTPCStepDepositReader(
                 files['step_deposit'], volume=volume)
@@ -270,6 +302,8 @@ class JAXTPCDataset(ShardEventDataset):
                                                 planes=planes)
         if use_label:
             self.label_reader = JAXTPCLabelReader(files['label'], volume=volume)
+        if corr:
+            self.corr_reader = JAXTPCCorrReader(files['corr'], planes=planes)
 
         self._canonical_reader = (self.step_deposit_reader or self.hits_reader
                                   or self.sensor_reader or self.label_reader)
@@ -304,6 +338,14 @@ class JAXTPCDataset(ShardEventDataset):
         hits = sensor = sensor_gid = None
         if self.hits_reader is not None:
             hits = self.hits_reader.read_event(real_idx)
+            if self.corr_reader is not None:
+                corr = self.corr_reader.read_event(real_idx)
+                for p, h in hits.items():
+                    m = corr[p]
+                    if len(h['plane_group']) and h['plane_group'].max() >= len(m):
+                        raise ValueError(f"{p}: hits groups beyond the corr file's "
+                                         f"{len(m)} — not the same event")
+                    h['group_id'] = m[h['plane_group']]
         if self.sensor_reader is not None:
             sensor = self.sensor_reader.read_event(real_idx)
         if self._hits_on_sensor_only or self._sensor_group:
@@ -315,8 +357,9 @@ class JAXTPCDataset(ShardEventDataset):
             refs['sensor'] = (sorted(sensor), [sensor_gid[p] for p in
                                                sorted(sensor)])
         if hits is not None:
-            refs['hits'] = (sorted(hits), [hits[p]['group_id'] for p in
-                                           sorted(hits)])
+            if self.corr_reader is not None:
+                refs['hits'] = (sorted(hits), [hits[p]['group_id'] for p in
+                                               sorted(hits)])
             if 'hits' in self._modalities:
                 data['hits'] = self._build_hits_cloud(hits)
         if 'sensor' in self._modalities:
@@ -329,6 +372,8 @@ class JAXTPCDataset(ShardEventDataset):
             data['step'] = self.step_reader.read(
                 meta['job_ids'][num], meta['job_events'][num],
                 meta['event_ids'][num])
+            if 'track_id' in data['step']:            # step_truth=True
+                data['step'].setdefault('_roles', {})['track_id'] = ('label', 'track')
             n_groups = self._join_step_deposit(
                 data['step'], self.step_deposit_reader.read_event(real_idx))
         elif self.step_deposit_reader is not None:
@@ -493,8 +538,14 @@ class JAXTPCDataset(ShardEventDataset):
         """The planes' hit entries as one cloud (``_build_relations`` adds
         ``group`` from the entries' volume-local group ids)."""
         planes, coord, energy, plane_id = self._merge_planes(raw, 'charge')
-        return {'coord': coord, 'energy': energy, 'plane_id': plane_id,
-                'planes': planes, 'readout_type': self._readout_type}
+        out = {'coord': coord, 'energy': energy, 'plane_id': plane_id,
+               'planes': planes, 'readout_type': self._readout_type}
+        if planes:
+            # the hits block of each entry, numbered per plane (unique within
+            # a plane only; no link to other planes or to steps)
+            out['plane_group'] = (np.concatenate([raw[p]['plane_group'] for p in planes])
+                                  .astype(np.int32)[:, None])
+        return out
 
     def _match_cells(self, hits, sensor, mask, group):
         """Hits against sensor cells, per plane (raw reader dicts). ``mask``:
@@ -608,6 +659,18 @@ class JAXTPCDataset(ShardEventDataset):
         return planes, coord, energy, plane_id
 
 
+def _require_format4(paths):
+    """Every JAXTPC file must be format 4 (the format-3 layout, which ordered
+    and numbered points by particle, is no longer read)."""
+    from ._shard_meta import read_shard_meta
+    for p in paths:
+        v = read_shard_meta(p)['config_attrs'].get('format_version')
+        if v is None or int(v) != 4:
+            raise ValueError(f"{p}: JAXTPC format_version {v}, pimm-data reads 4 "
+                             "(rewrite format-3 productions with JAXTPC "
+                             "production/migrate_f3.py)")
+
+
 def _require_blosc():
     """dprod writes every file blosc-zstd; without the filter h5py fails on
     the first read, deep inside, naming a plugin directory."""
@@ -696,7 +759,7 @@ def production_files(data_root, readout, tasks='*', bucket='*'):
     """The files of a dprod campaign's ``data/`` directory, per modality::
 
         data/edepsim/<bucket>/edepsim_j<job>-<job>_step.h5  one per edep-sim job
-        data/jaxtpc_<ro>/<bucket>/jaxtpc_<ro>_<task>/{sensor,hits,step_deposit}/*.h5
+        data/jaxtpc_<ro>/<bucket>/jaxtpc_<ro>_<task>/{sensor,hits,step_deposit,corr}/*.h5
         data/supera_<ro>/<bucket>/supera_<ro>_<task>/supera_<ro>_<task>.h5
 
     Returns ``{modality: sorted file paths}``. ``tasks``: a glob pattern on
@@ -711,12 +774,12 @@ def production_files(data_root, readout, tasks='*', bucket='*'):
     import re
     j = os.path.join
     pats = [tasks] if isinstance(tasks, str) else list(tasks)
-    out = {m: set() for m in ('sensor', 'hits', 'step_deposit', 'label')}
+    out = {m: set() for m in ('sensor', 'hits', 'step_deposit', 'corr', 'label')}
     for t in pats:
         sim = j(data_root, f'jaxtpc_{readout}', bucket, f'jaxtpc_{readout}_{t}')
         sup = j(data_root, f'supera_{readout}', bucket, f'supera_{readout}_{t}')
         out['label'].update(glob.glob(j(sup, f'supera_{readout}_{t}.h5')))
-        for m in ('sensor', 'hits', 'step_deposit'):
+        for m in ('sensor', 'hits', 'step_deposit', 'corr'):
             out[m].update(glob.glob(j(sim, m, '*.h5')))
     out = {m: sorted(v) for m, v in out.items()}
     token = re.compile(r'j(\d{6})-(\d{6})')

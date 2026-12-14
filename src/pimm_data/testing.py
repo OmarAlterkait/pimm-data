@@ -506,25 +506,29 @@ def production_task(i, merge=1):
 def make_production_sample(outdir, readout='wire', n_events=3, n_tasks=2,
                            merge=2, n_volumes=2, n_groups=6, seed=0,
                            empty_volume=True, digitized=True):
-    """A dprod campaign under ``{outdir}/data``; returns that ``data`` root.
+    """A dprod campaign under ``{outdir}/data`` (format 4); returns that
+    ``data`` root.
 
     ``n_tasks`` tasks of ``n_events`` events, each task over ``merge``
-    edep-sim jobs (one step file per job, the events split between them in
-    order), as dprod writes them::
+    edep-sim jobs (one step and one mctruth file per job, the events split
+    between them in order), as dprod writes them::
 
-        edepsim/j000000/edepsim_<job>_step.h5
-        jaxtpc_<ro>/j000000/jaxtpc_<ro>_<task>/{sensor,hits,step_deposit}/*.h5
+        edepsim/j000000/edepsim_<job>_{step,mctruth}.h5
+        jaxtpc_<ro>/j000000/jaxtpc_<ro>_<task>/{sensor,hits,step_deposit,corr}/*.h5
         supera_<ro>/j000000/supera_<ro>_<task>/supera_<ro>_<task>.h5
 
     Event ``e`` of task ``i`` has ``event_id`` ``EVENT_ID_BASE + i*n_events +
     e``. Per event: the seven particle rows of :data:`SUPERA_FRAGMENTS`, two
     interactions, ``n_volumes`` volumes of ``n_groups`` groups. Each group
     is a run of 1-5 steps (:data:`PRODUCTION_OUTSIDE` steps in no volume
-    before and after) owned by a random fragment row, or none (group 0 of
-    every volume never); its steps carry one Geant4 track: the row's
+    before and after) owned by a random fragment row, or none (the first
+    group made in every volume never); its steps carry one Geant4 track: the row's
     ``track_id``, or for every third group another track merged into the
-    fragment. The volumes' rows interleave in the step file, as in Geant4
-    order. A fragment
+    fragment. The events are made in Geant4 order and written in format 4
+    (:func:`_format4`): step rows in position order with the track ids and
+    momenta in mctruth (``steps/track_id``, ``p``, ``step_row``), step_deposit
+    rows in step-file order with groups numbered by first row, hits blocks
+    numbered per plane, linked through corr. A fragment
     row's first / last point is the first / last step of its groups; rows
     that are neither a fragment nor an instance have none (NaN). About 80%
     of groups have hits on each plane; about a quarter of the steps reach
@@ -546,25 +550,33 @@ def make_production_sample(outdir, readout='wire', n_events=3, n_tasks=2,
         sim = j(data, f'jaxtpc_{readout}', 'j000000', f'jaxtpc_{readout}_{task}')
         sup = j(data, f'supera_{readout}', 'j000000', f'supera_{readout}_{task}')
         for d in (j(data, 'edepsim', 'j000000'), sup,
-                  *(j(sim, m) for m in ('sensor', 'hits', 'step_deposit'))):
+                  *(j(sim, m) for m in ('sensor', 'hits', 'step_deposit', 'corr'))):
             os.makedirs(d, exist_ok=True)
         ids = EVENT_ID_BASE + i * n_events + np.arange(n_events)
         job = i * merge + np.arange(n_events) * merge // max(n_events, 1)
         job_event = np.array([int((job[:e] == job[e]).sum())
                               for e in range(n_events)])
-        events = [_production_event(
+        events = [_format4(_production_event(
             rng, readout, n_volumes,
             [0 if empty_volume and e == n_events - 1 and v == 0 else n_groups
-             for v in range(n_volumes)], grid)
+             for v in range(n_volumes)], grid))
             for e in range(n_events)]
         for jid in np.unique(job):
             sel = np.flatnonzero(job == jid)
-            with h5py.File(j(data, 'edepsim', 'j000000',
-                             f'edepsim_j{jid:06d}-{jid:06d}_step.h5'), 'w') as f:
+            base = j(data, 'edepsim', 'j000000', f'edepsim_j{jid:06d}-{jid:06d}')
+            with h5py.File(base + '_step.h5', 'w') as f, \
+                    h5py.File(base + '_mctruth.h5', 'w') as m:
+                f.create_group('schema').attrs.update(
+                    role='step', format_version=4, step_order='position')
+                m.create_group('schema').attrs.update(role='mctruth', format_version=4)
                 for g, e in zip(_dprod(f, ids[sel], job[sel], job_event[sel]),
                                 sel):
                     for c, a in events[e]['steps'].items():
                         g.create_dataset(c, data=a)
+                for g, e in zip(_dprod(m, ids[sel], job[sel], job_event[sel]),
+                                sel):
+                    for c, a in events[e]['truth'].items():
+                        g.create_dataset(f'steps/{c}', data=a)
         name = lambda m: j(sim, m, f'sim_{readout}_{m}_jaxtpc_{readout}_{task}.h5')
         with h5py.File(name('step_deposit'), 'w') as f:
             _production_config(f, readout, 'step_deposit', n_volumes)
@@ -572,9 +584,10 @@ def make_production_sample(outdir, readout='wire', n_events=3, n_tasks=2,
                 for v, d in enumerate(ev['volumes']):
                     vg = g.create_group(f'volume_{v}')
                     vg.attrs['n_steps'] = len(d['rows'])
+                    vg.attrs['n_groups'] = d['n_groups']
                     vg.create_dataset('step_index', data=np.diff(
                         d['rows'], prepend=0).astype(np.uint32))
-                    vg.create_dataset('group_runs', data=d['runs'].astype(np.uint16))
+                    vg.create_dataset('group', data=d['group'].astype(np.uint16))
                     for c in ('charge', 'photons'):
                         vg.create_dataset(c, data=d[c].astype(np.float32))
                     vg.create_dataset('in_window', data=d['in_window'])
@@ -592,6 +605,14 @@ def make_production_sample(outdir, readout='wire', n_events=3, n_tasks=2,
                         ch.attrs.update(scale_factor=PRODUCTION_THRESHOLD / 16,
                                         units=('electron/us' if readout == 'pixel'
                                                else 'electron'))
+                        pg.attrs['n_groups'] = len(h['group_sizes'])
+        with h5py.File(name('corr'), 'w') as f:
+            _production_config(f, readout, 'corr', n_volumes)
+            for g, ev in zip(_dprod(f, ids, job, job_event), events):
+                for v, d in enumerate(ev['volumes']):
+                    vg = g.create_group(f'volume_{v}')
+                    for pk, m in d['corr'].items():
+                        vg.create_dataset(f'{pk}/group', data=m.astype(np.uint16))
         with h5py.File(name('sensor'), 'w') as f:
             cfg = _production_config(f, readout, 'sensor', n_volumes)
             cfg.attrs['num_time_steps'] = int(grid['num_time_steps'])
@@ -690,7 +711,7 @@ def _dprod(f, ids, job, job_event):
 
 def _production_config(f, readout, role, n_volumes):
     cfg = f.create_group('config')
-    cfg.attrs.update(format_version=3, readout_type=readout, role=role,
+    cfg.attrs.update(format_version=4, readout_type=readout, role=role,
                      n_volumes=n_volumes, group_size=5, gap_threshold_mm=3.0,
                      hits_threshold=PRODUCTION_THRESHOLD,
                      production_version='synthetic')
@@ -891,3 +912,71 @@ def _production_event(rng, readout, n_volumes, n_groups, grid):
      interactions['vertex_status']) = nominal_position(vx, n_volumes)
     return dict(steps=steps, volumes=volumes, particles=particles,
                 interactions=interactions)
+
+
+def _spread3(v):
+    v = np.asarray(v, np.uint64) & np.uint64(0x1fffff)
+    for s, m in ((32, 0x1f00000000ffff), (16, 0x1f0000ff0000ff),
+                 (8, 0x100f00f00f00f00f), (4, 0x10c30c30c30c30c3),
+                 (2, 0x1249249249249249)):
+        v = (v | (v << np.uint64(s))) & np.uint64(m)
+    return v
+
+
+def _position_order(pos, t, de):
+    """edep-sim's step-file order: Morton code of the 0.01 mm cell, then x, y,
+    z, t, de, then the Geant4 row."""
+    pos = np.asarray(pos, np.float32)
+    code = np.zeros(len(pos), np.uint64)
+    for k in range(3):
+        c = np.clip(np.floor(pos[:, k].astype(np.float64) / 0.01) + 1048576.0,
+                    0, 2097151).astype(np.uint64)
+        code |= _spread3(c) << np.uint64(k)
+    return np.lexsort((np.arange(len(pos)), de, t, pos[:, 2], pos[:, 1],
+                       pos[:, 0], code))
+
+
+def _format4(ev):
+    """An event made in Geant4 order (:func:`_production_event`), as format 4
+    writes it: step rows in position order without ``track_id`` / ``p``, which
+    go with ``step_row`` to ``truth`` (mctruth ``steps/``, Geant4 order);
+    per volume the step rows in step-file order with their ``group`` numbered
+    1.. by first row (``n_groups``; ``owner`` follows), hits blocks in
+    position order without ``group_ids``, and ``corr`` (per plane, the group of
+    each block)."""
+    st = ev['steps']
+    o = _position_order(st['positions'], st['t'], st['de'])
+    row = np.empty(len(o), np.int32)
+    row[o] = np.arange(len(o))
+    ev['truth'] = {'track_id': st['track_id'].astype(np.int32),
+                   'p': st['p'].astype(np.float32), 'step_row': row}
+    ev['steps'] = {c: a[o] for c, a in st.items() if c not in ('track_id', 'p')}
+    for d in ev['volumes']:
+        rows = row[d.pop('rows')]
+        runs = d.pop('runs')
+        gid = np.repeat(np.arange(1, len(runs) + 1), runs)
+        so = np.argsort(rows, kind='stable')
+        relabel = np.zeros(len(runs) + 1, np.int64)
+        seen, first = np.unique(gid[so], return_index=True)
+        relabel[seen[np.argsort(first)]] = np.arange(1, len(seen) + 1)
+        d['rows'], d['group'], d['n_groups'] = rows[so], relabel[gid][so], len(runs)
+        for c in ('charge', 'photons', 'in_window'):
+            d[c] = d[c][so]
+        owner = np.empty_like(d['owner'])
+        owner[relabel[1:] - 1] = d['owner']
+        d['owner'] = owner
+        d['corr'] = {}
+        for pk, h in d['hits'].items():
+            sizes = h['group_sizes'].astype(np.int64)
+            code = np.zeros(len(sizes), np.uint64)
+            for a_, c_ in enumerate(sorted(k for k in h if k.startswith('group_center_'))):
+                code |= _spread3(np.asarray(h[c_], np.int64) + 32768) << np.uint64(a_)
+            bo = np.argsort(code, kind='stable')
+            st_ = np.r_[0, np.cumsum(sizes)[:-1]].astype(np.int64)
+            ns = sizes[bo]
+            eidx = (np.repeat(st_[bo] - np.r_[0, np.cumsum(ns)[:-1]], ns)
+                    + np.arange(int(ns.sum())))
+            d['corr'][pk] = relabel[h.pop('group_ids').astype(np.int64)][bo]
+            d['hits'][pk] = {c: (a[bo] if c == 'group_sizes' or c.startswith('group_center_')
+                                 else a[eidx]) for c, a in h.items()}
+    return ev
