@@ -47,16 +47,18 @@ Rows (one per keypoint), in the part that hosts them:
                      a ``_geometry`` direction: rotations and flips turn it)
 ``keypoint_nominal`` (K, 3) the same point in the readout's nominal drift
                      frame, mm: where the hits put it
-                     (``x - drift_direction * v * t``; pysupera 4.3's
-                     ``*_pos_nominal`` / ``vertex_nominal``). Not a
-                     ``_geometry`` column: step's transforms leave it.
-                     NaN where not valid
+                     (``(x - drift_direction * v * t, y, z)`` plus the drift
+                     shift JAXTPC applied to the nearest step's charge,
+                     i.e. space charge; pysupera 4.3's ``*_pos_nominal`` /
+                     ``vertex_nominal``). Not a ``_geometry`` column:
+                     step's transforms leave it. NaN where not valid
 ``keypoint_volume``  (K, 1) the volume of the true position (-1: none). A
                      particle crossing the cathode has its first and last
                      points in different volumes, about 2 v t apart in the
                      nominal frame: match a keypoint to hits of its volume
 ``keypoint_valid``   (K, 1) bool: pysupera's status is ok (0); false for a
-                     point outside every volume or without a position
+                     point outside every volume, without a position or with
+                     no step in its volume
 
 The nominal columns need pysupera format 4.3; an older label file raises.
 
@@ -73,7 +75,7 @@ import numpy as np
 from . import _resolve
 
 #: pysupera's status of a nominal position: 0 ok (1 outside every volume,
-#: 2 no position, 3 no readout geometry)
+#: 2 no position, 3 no readout geometry, 4 no step in its volume)
 STATUS_OK = 0
 
 KINDS = ('particle_first', 'particle_last', 'vertex', 'fragment_first',

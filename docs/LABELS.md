@@ -116,11 +116,14 @@ on points) have none.
 The same point in the readout's **nominal drift frame**, where the hits put it
 (pysupera format 4.3's `*_pos_nominal`, `vertex_nominal`):
 
-- `keypoint_nominal` (K, 3), mm: `x - drift_direction * v * t`, y and z
-  unchanged. NaN where not valid.
+- `keypoint_nominal` (K, 3), mm: `(x - drift_direction * v * t, y, z) +
+  drift_shift`, the drift shift being what JAXTPC's drift did to the charge
+  of the step nearest to the point (JAXTPC step_deposit `drift_shift`: space
+  charge's change of the drift time as an x shift and its transverse
+  displacement; 0 without space charge). NaN where not valid.
 - `keypoint_volume` (K, 1): the volume of the true position (-1: none).
 - `keypoint_valid` (K, 1) bool: pysupera's status is ok (0). False for a point
-  outside every volume or without a position.
+  outside every volume, without a position, or with no step in its volume.
 
 Match a keypoint against hits of its own volume: a particle that crosses the
 cathode has its first and last points in different volumes, about 2 v t apart
