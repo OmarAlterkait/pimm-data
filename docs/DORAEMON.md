@@ -1,13 +1,21 @@
 # The doraemon LArTPC production in pimm-data
 
-The format dprod writes (edep-sim -> JAXTPC wire / pixel -> pysupera; JAXTPC's
-files: JAXTPC `docs/production/data-formats.md`, `format_version` 3). `JAXTPCDataset`
-reads exactly these files, as written; it reads no other layout.
+The format dprod writes (edep-sim -> JAXTPC wire / pixel -> pysupera; format 4:
+edep-sim HDF5 `format_version` 4, JAXTPC `format_version` 4, see JAXTPC
+`docs/production/data-formats.md`). `JAXTPCDataset` reads exactly these files, as
+written; it reads no other layout. Format-3 files are refused; JAXTPC's
+`production/migrate_f3.py` rewrites a format-3 task as format 4.
+
+Format 4 keeps the correspondence out of the files a model reads: no row order,
+id or column of the step, step_deposit, hits or sensor files says which particle
+made a point, and no id is shared between hits planes or between hits and steps.
+The links are in truth files only: the edep-sim mctruth file (steps' track ids),
+JAXTPC's corr file (each hits group's volume group) and the pysupera label.
 
 ```python
 from pimm_data import JAXTPCDataset
 
-root = '/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data'
+root = '<campaign>/data'                          # a format-4 dprod campaign
 ds = JAXTPCDataset(root, 'wire',                  # or 'pixel'
                    tasks='*',                     # task tokens / patterns: the split unit
                    modalities=('step', 'hits'), labels='all',
@@ -20,7 +28,7 @@ Runnable examples on that campaign: `examples/doraemon/`.
 
 ```
 <root>/edepsim/<bucket>/edepsim_j<job>-<job>_{step,mctruth}.h5  one per edep-sim job (200 events)
-<root>/jaxtpc_<ro>/<bucket>/jaxtpc_<ro>_<task>/{step_deposit,hits,sensor}/*.h5
+<root>/jaxtpc_<ro>/<bucket>/jaxtpc_<ro>_<task>/{step_deposit,hits,sensor,corr}/*.h5
 <root>/supera_<ro>/<bucket>/supera_<ro>_<task>/supera_<ro>_<task>.h5
 ```
 
@@ -45,23 +53,30 @@ interaction at t ~ 0 there, and only single particles too late or too far
 from the anode). With `volume=N` such an event is a sample with no row; every
 transform takes it.
 
-| file | content | part |
-|---|---|---|
-| edep-sim step | every Geant4 step: `positions` (float32 mm), `de`, `dx`, `theta`, `phi`, `t` (ns), `p`, `track_id` | `step`: `coord`, `energy`, `dx`, `theta`, `phi`, `t0_us`, `p`, `track_id` |
-| `step_deposit` | per volume: `step_index` (rows, diff-coded), `charge`, `photons`, `group_runs`, `in_window` bits | on `step`: `volume_id` (-1: no volume), `group`, `charge`, `photons` (NaN outside), `in_window` (1: reaches a plane inside the window), `qs` (share of its group's charge) |
-| `hits` | per plane: `group_ids` (1-based), `group_sizes`, `group_center_*`, `offset_*`, `charge` (int32 x `scale_factor`) | `hits`: `coord`, `energy` (wire: electrons, pixel: electron/us), `plane_id`, `group` |
-| `sensor` | per plane: delta-coded cells, `values` (wire: uint16 ADC, pedestal attr; pixel: int32) | `sensor`: `coord`, `energy` (pedestal subtracted), `plane_id`, dense-path geometry |
-| label | `particles`, `interactions`, per volume `fragment_id`, `is_le` per group | `particle`, `interaction` tables; `group.fragment` |
+| file | read by | content | part |
+|---|---|---|---|
+| edep-sim step | model | every Geant4 step, rows in position order: `positions` (float32 mm), `de`, `dx`, `theta`, `phi`, `t` (ns) | `step`: `coord`, `energy`, `dx`, `theta`, `phi`, `t0_us` |
+| edep-sim mctruth | truth | per step in Geant4 order `steps/track_id`, `steps/p`, `steps/step_row` (its step-file row); particles, vertices, ... | with `step_truth=True`, on `step`: `track_id`, `p` |
+| `step_deposit` | model | per volume: `step_index` (rows, ascending, diff-coded), `charge`, `photons`, `group` (1..`n_groups`, numbered by first row), `in_window` bits | on `step`: `volume_id` (-1: no volume), `group`, `charge`, `photons` (NaN outside), `in_window` (1: reaches a plane inside the window), `qs` (share of its group's charge) |
+| `hits` | model | per plane, one block per group numbered per plane: `group_sizes`, `group_center_*`, `offset_*`, `charge` (int32 x `scale_factor`) | `hits`: `coord`, `energy` (wire: electrons, pixel: electron/us), `plane_id`, `plane_group` |
+| `corr` | truth | per plane `group`: the volume group of each hits block | with labels / keypoints / `sensor_group`, on `hits`: `group` |
+| `sensor` | model | per plane: delta-coded cells, `values` (wire: uint16 ADC, pedestal attr; pixel: int32) | `sensor`: `coord`, `energy` (pedestal subtracted), `plane_id`, dense-path geometry |
+| label | truth | `particles`, `interactions`, per volume `fragment_id`, `is_le` per group | `particle`, `interaction` tables; `group.fragment` |
 
 ## Groups and labels
 
 `group` has one row per JAXTPC group, event-wide (each volume's groups follow
-those of the volumes before it). `step.group` and `hits.group` reference it, so
-steps and hits are linked with or without the label file. With it,
-`group.fragment` references `particle`.
+those of the volumes before it). `step.group` references it: a group is a few
+consecutive steps of one particle, numbered by position, visible by design.
+`hits.group` references it only when the corr file is read (with `labels=`,
+`keypoints=` or `sensor_group=`): the hits file numbers its groups per plane
+(`hits.plane_group`), so without the truth files hits are linked to nothing
+outside their plane. With the label file, `group.fragment` references
+`particle`.
 
 Truth chain: step row -> `step_deposit` group -> label `volume_V/fragment_id[g-1]`
--> fragment row -> instance -> interaction. A group with no hits has no
+-> fragment row -> instance -> interaction; hit -> `plane_group` -> corr
+`group` -> the same chain. A group with no hits has no
 fragment (-1); on f3_10k every hit has one (pixel rerun: 0 of 473M hits
 unlabelled, 200 events). Unlabelled points are -1. A point's labels are its group's,
 resolved once per group and gathered per point (`_resolve.resolve_by_group`).
@@ -89,7 +104,8 @@ keypoint only when its instance has no other non-LE fragment.
 `volume=N` (one volume's steps, planes and groups), `in_window_only` (default
 `True`: only the steps that reach a plane of this readout inside its window; `qs`
 stays the share of the whole group's charge; `False` keeps every Geant4 step), `include_physics=False` (`coord`, `energy`,
-`track_id`, `volume_id`, `group`, `in_window`, `qs` only).
+`volume_id`, `group`, `in_window`, `qs` only), `step_truth=True` (each step's
+Geant4 `track_id`, role `('label', 'track')`, and `p`, from mctruth: truth).
 
 Hits against the sensor: a sensor cell is kept where the sum of all groups
 passes the sensor threshold. Wire hits are a group's charge before the detector
@@ -99,11 +115,12 @@ threshold, or the cell's largest), so every pixel sensor cell has a hit
 (JAXTPC `production/save.py:select_hits`).
 `hits_on_sensor_only=True` drops the hits on no sensor cell;
 `sensor_group=True` gives each sensor cell `group`, that of its
-largest-|charge| hit (-1: no hit), so `labels=` label sensor cells.
+largest-|charge| hit (-1: no hit; equal charges: the first in file order), so
+`labels=` label sensor cells; it reads corr.
 
 ## Compared with LUCiD WAND
 
 WAND's step also carries a per-segment track id, and its labels hang off Geant4
 tracks (`per_track` -> `per_particle`). Here labels hang off JAXTPC groups,
-because pysupera labels groups; `track_id` is on each step for joins to the
-mctruth file only.
+because pysupera labels groups; the steps' track ids are truth in the mctruth
+file (`step_truth=True` reads them, for joins and checks).

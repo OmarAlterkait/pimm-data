@@ -4,7 +4,7 @@ Multimodal detector dataset loaders for particle-imaging ML workflows.
 
 Reads simulation output produced by:
 
-- **JAXTPC** — the doraemon LArTPC production (dprod: edep-sim step, JAXTPC `step_deposit` / `sensor` / `hits`, pysupera label; `docs/DORAEMON.md`)
+- **JAXTPC** — the doraemon LArTPC production, format 4 (dprod: edep-sim step + mctruth, JAXTPC `step_deposit` / `sensor` / `hits` / `corr`, pysupera label; `docs/DORAEMON.md`)
 - **LUCiD** — Water Cherenkov / PhotonSim simulation (`step` / `sensor` / `hits` / `labl` HDF5, `format_version >= 3`)
 - **Optical** — PMT light (goop) output as per-chunk waveforms (`OpticalDataset`; label & east/west schemas)
 
@@ -33,12 +33,12 @@ revision: the API still changes between minor versions.
 ```python
 from pimm_data import JAXTPCDataset
 
-root = "/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data"
+root = "<campaign>/data"         # a format-4 dprod campaign (docs/DORAEMON.md)
 ds = JAXTPCDataset(root, "wire", tasks="*",
                    modalities=("step", "hits"),
                    labels=("segment_motif", "instance_fragment"))
 sample = ds.get_data(0)          # numpy arrays, no transforms
-print(sample["step"].keys())     # coord, energy, track_id, group, in_window, segment_motif, ...
+print(sample["step"].keys())     # coord, energy, group, in_window, segment_motif, ...
 ```
 
 The doraemon production (dprod: edep-sim, JAXTPC, pysupera): `docs/DORAEMON.md`,
@@ -76,7 +76,7 @@ from torch.utils.data import DataLoader
 from pimm_data import JAXTPCDataset, collate_fn
 
 ds = JAXTPCDataset(
-    "/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data", "wire",
+    "<campaign>/data", "wire",           # a format-4 dprod campaign
     modalities=("step",),
     labels=("segment_motif",),          # pysupera's label; per-point motif class
     transform=[
@@ -141,11 +141,13 @@ when labels are requested.
 
 ### The `group` part
 
-JAXTPC always emits `group`: one row per JAXTPC group, event-wide (`volume`;
-with labels also `fragment`, a reference into `particle`). `step.group` (from
-`step_deposit`) and `hits.group` (from the hits file) reference it, and
-`step.qs` is each step's share of its group's charge. It is the step <-> hits
-correspondence, with or without labels.
+JAXTPC emits `group` whenever steps or hits are read: one row per JAXTPC group,
+event-wide (`volume`; with labels also `fragment`, a reference into
+`particle`). `step.group` (from `step_deposit`) references it, and `step.qs` is
+each step's share of its group's charge. `hits.group` references it only when
+the corr file is read (with `labels=`, `keypoints=` or `sensor_group=`): the
+hits file numbers its groups per plane (`hits.plane_group`), so the step <->
+hits and plane <-> plane correspondence is truth, read with the labels.
 
 ---
 
@@ -165,8 +167,8 @@ and on each entry; the joint index checks it across modalities.
 
 ```
 data_root/
-  edepsim/<bucket>/edepsim_j<job>-<job>_step.h5                one per edep-sim job
-  jaxtpc_<ro>/<bucket>/jaxtpc_<ro>_<task>/{step_deposit,hits,sensor}/*.h5
+  edepsim/<bucket>/edepsim_j<job>-<job>_{step,mctruth}.h5      one per edep-sim job
+  jaxtpc_<ro>/<bucket>/jaxtpc_<ro>_<task>/{step_deposit,hits,sensor,corr}/*.h5
   supera_<ro>/<bucket>/supera_<ro>_<task>/supera_<ro>_<task>.h5
 ```
 
@@ -256,16 +258,18 @@ JAXTPC reads one readout, `readout='wire'` (U/V/Y planes, coord `(M, 2)`)
 or `'pixel'` (coord `(M, 3)`).
 
 ```python
-data['step'] = {                  # every Geant4 step (edep-sim)
+data['step'] = {                  # every Geant4 step (edep-sim), in position order
     'coord':     (N, 3) float32,  # mm
     'energy':    (N, 1) float32,  # MeV
-    'track_id':  (N, 1) int32,    # the particle's row in the edep-sim mctruth file
     'volume_id': (N, 1) int32,    # -1: in no volume
     'group':     (N,) int32,      # ref -> group (-1: no group)
     'in_window': (N, 1) int32,    # reaches a plane inside the readout window
     'qs':        (N, 1) float32,  # share of its group's charge
     # include_physics=True (default):
-    'dx', 'theta', 'phi', 'p', 't0_us', 'charge', 'photons': (N, 1) each,
+    'dx', 'theta', 'phi', 't0_us', 'charge', 'photons': (N, 1) each,
+    # step_truth=True only (truth, from the mctruth file):
+    'track_id': (N, 1) int32,     # the particle's row in mctruth; role ('label', 'track')
+    'p':        (N, 1) float32,   # |momentum| at the start of the step, MeV/c
     # labels= only, the names asked for: (N, 1) each, except vertex (N, 3)
     'segment_motif': ..., 'instance_particle': ..., 'vertex': ..., ...
     '_roles': {...},           # non-default roles: group -> ('ref','group'),
@@ -290,7 +294,9 @@ data['hits'] = {
     'coord':        (E, D) float32,
     'energy':       (E, 1) float32,
     'plane_id':     (E, 1) int32,
-    'group':        (E,) int32,        # ref -> group
+    'plane_group':  (E, 1) int32,      # the entry's block, numbered per plane
+    'group':        (E,) int32,        # ref -> group; only with corr (labels=,
+                                       # keypoints=, sensor_group=)
     'planes':       [str, ...],
     'readout_type': 'wire' | 'pixel',
     # labels= only, as for step
@@ -663,7 +669,8 @@ batch['step_offset']         # tensor([N0, N0+N1, ...])  (B,), no leading 0
 | `le_is_stuff` | bool | `True` | Low-energy scatters keep their class, get no fragment/particle instance |
 | `momentum` | str | `'start'` | `momentum` key: `|p|` at creation or first visible step (`'first'`) |
 | `in_window_only` | bool | `True` | Keep only the steps that reach a plane inside the readout window; `False` keeps every Geant4 step |
-| `include_physics` | bool | `True` | Load dx, theta, phi, p, t0_us, charge, photons |
+| `include_physics` | bool | `True` | Load dx, theta, phi, t0_us, charge, photons |
+| `step_truth` | bool | `False` | Add each step's Geant4 `track_id` and `p` from the mctruth file (truth) |
 | `transform` | list/None | `None` | List of transform dicts (NOT a Compose object) |
 | `max_len` | int | `-1` | Cap on event count (`-1` = no cap) |
 

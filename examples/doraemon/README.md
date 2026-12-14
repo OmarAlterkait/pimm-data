@@ -4,17 +4,20 @@ The doraemon production format: edep-sim -> JAXTPC wire / pixel -> pysupera, run
 (format: JAXTPC `docs/production/data-formats.md`; loader:
 `docs/DORAEMON.md`). pimm-data reads the files as written.
 
-The campaign being produced is `doraemon_2026_f3_10k`:
+A format-4 campaign's `data/` directory (format-3 campaigns, e.g. `doraemon_2026_f3_10k`,
+are refused until rewritten with JAXTPC's `production/migrate_f3.py`):
 
 ```
-/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data/
+<campaign>/data/
     edepsim/<bucket>/edepsim_j<job>-<job>_step.h5  every Geant4 step (one file per edep-sim job,
-                                                200 events); the readouts share it
+                                                200 events), in position order; the readouts share it
+    edepsim/<bucket>/edepsim_j<job>-<job>_mctruth.h5  truth: particles, the steps' track ids and momenta
     jaxtpc_{wire,pixel}/<bucket>/jaxtpc_{ro}_<task>/
         step_deposit/   per volume: the steps inside it, their charge, photons, JAXTPC group,
                         in_window bits
-        hits/           per plane: hit entries in blocks per group (volume group ids, 1-based)
+        hits/           per plane: hit entries in blocks per group, numbered per plane
         sensor/         the thresholded readout
+        corr/           truth: the volume group of each hits block
     supera_{wire,pixel}/<bucket>/supera_{ro}_<task>/supera_{ro}_<task>.h5
                         pysupera's label: particles, interactions, per volume fragment_id
                         and is_le per group
@@ -65,7 +68,7 @@ Without the helper:
 
 ```python
 from pimm_data import JAXTPCDataset
-root = '/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data'
+root = '<campaign>/data'          # a format-4 campaign
 ds = JAXTPCDataset(root, 'wire', tasks='j00000*',
                    modalities=('step', 'hits'), labels='all', keypoints=('all', 'fragment'))
 ```
@@ -77,8 +80,8 @@ pysupera's target (`DORAEMON_ROOT`, `DORAEMON_READOUT`).
 
 | part | rows | columns |
 |---|---|---|
-| `step` | every Geant4 step | `coord` (mm), `energy` (MeV), `track_id`, `dx`, `theta`, `phi`, `p`, `t0_us`; from step_deposit `volume_id` (-1: no volume), `group`, `charge`, `photons` (NaN outside a volume), `in_window` (1: reaches a plane of this readout inside its window); labels |
-| `hits` | hit entries | `coord` ((wire, time) or (py, pz, time)), `energy` (wire: electrons, pixel: electron/us), `plane_id`, `group`; labels |
+| `step` | every Geant4 step | `coord` (mm), `energy` (MeV), `dx`, `theta`, `phi`, `t0_us`; from step_deposit `volume_id` (-1: no volume), `group`, `charge`, `photons` (NaN outside a volume), `in_window` (1: reaches a plane of this readout inside its window); labels; with `step_truth=True` `track_id`, `p` (truth, from mctruth) |
+| `hits` | hit entries | `coord` ((wire, time) or (py, pz, time)), `energy` (wire: electrons, pixel: electron/us), `plane_id`, `plane_group` (the entry's block, per plane); with labels `group` (through corr) and labels |
 | `sensor` | readout | no labels, unless `sensor_group=True` (`group` and labels through it) |
 | `group` | JAXTPC groups | `volume`, `fragment` (row of `particle`; -1: a group pysupera gave no fragment) |
 | `particle` | pysupera's particles (ids = rows) | `pdg`, `is_primary`, `momentum_*`, `fragment`, `instance`, `fragment_instance`, `parent`, `ancestor`, `interaction`, first / last points, `track_id`, `parent_track_id` |

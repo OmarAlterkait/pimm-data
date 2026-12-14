@@ -116,8 +116,9 @@ per-segment Cherenkov (needs physics-key names); optical waveform model (TBD).
 
 ### Real data roots (verified loading)
 
-JAXTPC: `JAXTPCDataset('/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data', 'wire'|'pixel', tasks=...)`
-(examples: `examples/doraemon/`).
+JAXTPC: `JAXTPCDataset('<campaign>/data', 'wire'|'pixel', tasks=...)` on a format-4
+campaign (format-3 campaigns such as `doraemon_2026_f3_10k` must first be rewritten
+with JAXTPC's `production/migrate_f3.py`; examples: `examples/doraemon/`).
 
 | Dataset | `data_root` | `dataset_name` | `split` |
 |---|---|---|---|

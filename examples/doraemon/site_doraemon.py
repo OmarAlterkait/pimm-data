@@ -1,4 +1,4 @@
-"""The doraemon_2026_f3_10k production at S3DF, read with pimm-data.
+"""A doraemon production (format 4) at S3DF, read with pimm-data.
 
 Setup (once):
     pip install --user "git+https://github.com/OmarAlterkait/pimm-data" hdf5plugin
@@ -20,16 +20,17 @@ docs/DORAEMON.md in the pimm-data repo.
 
 A task (j000000-000004) is 5 edep-sim jobs, 1,000 events. Split is by task: the last
 N_VAL complete tasks are val, the rest train. The campaign may still be growing;
-only tasks whose files are all written are read. Override the location with
-DORAEMON_ROOT.
+only tasks whose files are all written are read. DORAEMON_ROOT names the campaign's
+data/ directory; it must be a format-4 production (a format-3 one is refused; JAXTPC's
+production/migrate_f3.py rewrites it).
 """
 import os
 
 from pimm_data import JAXTPCDataset, campaign_tasks
 
-ROOT = os.environ.get(
-    'DORAEMON_ROOT',
-    '/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data')
+ROOT = os.environ.get('DORAEMON_ROOT')
+if not ROOT:
+    raise SystemExit('set DORAEMON_ROOT to a format-4 doraemon campaign data/ directory')
 N_VAL = 5                                  # tasks held out for val
 
 
