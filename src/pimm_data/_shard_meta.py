@@ -42,9 +42,9 @@ def _dprod_table(f):
     entry number of each row, or None without it.
 
     The rows must be in entry order (``order='file'``): row k is the k-th
-    entry. A file whose entries have no gap (``entry_0`` .. ``entry_{n-1}``)
-    is read without listing its keys; one with a gap (an event JAXTPC
-    skipped) lists them, and its entry count must equal the rows."""
+    entry. The entry keys are always listed: skipped events leave gaps
+    anywhere in the numbering, and no cheaper test tells a gap-free file
+    from one with gaps. The entry count must equal the rows."""
     try:
         ev = f['dprod']['events']
         table = {c: ev[c][()].astype(np.int64) for c in ('event_id', 'job_id',
@@ -57,9 +57,6 @@ def _dprod_table(f):
         raise ValueError(f"{f.filename}: /dprod/events order={order!r}; its "
                          "rows must be the entries in order (order='file')")
     n = len(table['event_id'])
-    if n == 0 or (f'entry_{n - 1:06d}' in f and f'entry_{n:06d}' not in f):
-        table['entries'] = np.arange(n, dtype=np.int64)
-        return table
     entries = np.array(sorted(event_number(k) for k in f.keys()
                               if k.startswith('entry_') and is_event_key(k)),
                        dtype=np.int64)
