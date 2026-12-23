@@ -57,13 +57,21 @@ def _dprod_table(f):
         raise ValueError(f"{f.filename}: /dprod/events order={order!r}; its "
                          "rows must be the entries in order (order='file')")
     n = len(table['event_id'])
-    entries = np.array(sorted(event_number(k) for k in f.keys()
-                              if k.startswith('entry_') and is_event_key(k)),
-                       dtype=np.int64)
+    # dprod stamps the writer's own event groups: entry_NNNNNN (JAXTPC,
+    # pysupera) or event_NNN (GOOP optical). One file uses one of them.
+    keys = [k for k in f.keys() if is_event_key(k)]
+    prefixes = sorted({p for p in EVENT_PREFIXES for k in keys
+                       if k.startswith(p)})
+    if len(prefixes) > 1:
+        raise ValueError(f"{f.filename}: both {prefixes} event groups; a "
+                         "dprod file has one kind")
+    prefix = prefixes[0] if prefixes else 'entry_'
+    entries = np.array(sorted(event_number(k) for k in keys), dtype=np.int64)
     if len(entries) != n:
-        raise ValueError(f"{f.filename}: {len(entries)} entries, "
+        raise ValueError(f"{f.filename}: {len(entries)} {prefix}* groups, "
                          f"/dprod/events has {n} rows")
     table['entries'] = entries
+    table['prefix'] = prefix
     return table
 
 
@@ -111,12 +119,13 @@ def read_shard_meta(path):
             # dprod: /dprod/events row k is the k-th entry; per event number
             # (-1 where an entry is missing)
             present = table.pop('entries')
+            prefix = table.pop('prefix')
             size = int(present[-1]) + 1 if len(present) else 0
             for c in ('event_id', 'job_id', 'job_event'):
                 a = np.full(size, -1, np.int64)
                 a[present] = table[c]
                 table[c] = a
-            prefix, event_ids = 'entry_', table['event_id']
+            event_ids = table['event_id']
         else:
             keys = [k for k in f.keys() if is_event_key(k)]
             present = np.array(sorted(event_number(k) for k in keys),
