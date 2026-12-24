@@ -52,6 +52,10 @@ class OpticalSensorReader(ShardReaderBase):
     decode_digitization : bool
         Subtract the file's ``/config`` pedestal from the uint16 ADC (default
         True) — chunks are stored digitized; downstream works in subtracted ADC.
+    files : str, list[str] or None
+        Explicit shard paths or globs; replaces the search under
+        ``data_root`` (a dprod campaign's GOOP files:
+        ``production_files(root, readout)['optical']``).
     """
 
     _MODALITY = 'sensor'
@@ -59,9 +63,12 @@ class OpticalSensorReader(ShardReaderBase):
     #: Human label for the per-chunk ``instance`` group (the goop ``label_key``).
     group_kind = 'label'
 
-    def __init__(self, data_root, split='', dataset_name='optical',
-                 decode_digitization=True, **kwargs):
-        self.data_root = data_root
+    def __init__(self, data_root=None, split='', dataset_name='optical',
+                 decode_digitization=True, files=None, **kwargs):
+        if data_root is None and files is None:
+            raise ValueError("give data_root or files")
+        self.files = files
+        self.data_root = data_root if data_root is not None else ''
         self.split = split
         self.dataset_name = dataset_name
         self.decode_digitization = decode_digitization

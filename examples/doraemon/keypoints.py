@@ -31,7 +31,7 @@ for i, name in enumerate(KINDS):
 # a fragment keypoint and the steps of its fragment
 f = np.flatnonzero(kind == KINDS.index('fragment_first'))
 if len(f):
-    r = int(x['keypoint_fragment'][f[0]])
+    r = int(x['keypoint_fragment'][f[0], 0])
     pts = x['coord'][x['instance_fragment'].ravel() == r]
     d = np.linalg.norm(pts - x['keypoint'][f[0]], axis=1).min() if len(pts) else np.nan
     print(f'fragment {r}: {len(pts)} steps; first point to the nearest one: {d:.3f} mm')

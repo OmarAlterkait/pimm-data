@@ -90,8 +90,11 @@ class JAXTPCDataset(ShardEventDataset):
 
     Parameters
     ----------
-    data_root : str
-        A dprod campaign's ``data/`` directory.
+    data_root : str or list[str]
+        A dprod campaign's ``data/`` directory, or a list of them (the first
+        that has a stage wins). A derived campaign (dprod ``inherit:``) reads
+        its inherited stages from the campaign that made them
+        (:func:`stage_dirs`).
     readout : str
         ``'wire'`` or ``'pixel'``.
     tasks : str or list[str]
@@ -285,7 +288,7 @@ class JAXTPCDataset(ShardEventDataset):
         if self.step_reader is not None:
             self._check_step_event_ids()
 
-        super().__init__(split=readout, data_root=data_root,
+        super().__init__(split=readout, data_root=_first_root(data_root),
                          transform=transform, ignore_index=ignore_index,
                          loop=loop)
         if len(self.data_list) == 0:
@@ -621,24 +624,91 @@ def _require_blosc():
                           "h5py has no blosc filter: pip install hdf5plugin")
 
 
-def campaign_tasks(data_root, readout, bucket='*'):
+def campaign_tasks(data_root, readout, bucket='*', optical=False):
     """The task tokens (``j000000-000004``) of a campaign whose files are all
     written: step_deposit, hits, sensor and the label file (a file being
-    written is still ``.tmp``). Sorted; the unit to split a campaign by."""
+    written is still ``.tmp``); with ``optical``, also the GOOP light files.
+    Sorted; the unit to split a campaign by. ``data_root``: as for
+    :func:`production_files` (a derived campaign's inherited stages are found
+    in their own campaign)."""
     import glob
     import os
     j = os.path.join
+    sd = stage_dirs(data_root)
     out = []
-    for d in sorted(glob.glob(j(data_root, f'jaxtpc_{readout}', bucket,
+    for d in sorted(glob.glob(j(sd.get(f'jaxtpc_{readout}', ''),
+                                f'jaxtpc_{readout}', bucket,
                                 f'jaxtpc_{readout}_*'))):
         t = os.path.basename(d)[len(f'jaxtpc_{readout}_'):]
         b = os.path.basename(os.path.dirname(d))
-        label = j(data_root, f'supera_{readout}', b, f'supera_{readout}_{t}',
-                  f'supera_{readout}_{t}.h5')
-        if os.path.exists(label) and all(
-                glob.glob(j(d, m, '*.h5'))
-                for m in ('step_deposit', 'hits', 'sensor')):
+        label = j(sd.get(f'supera_{readout}', ''), f'supera_{readout}', b,
+                  f'supera_{readout}_{t}', f'supera_{readout}_{t}.h5')
+        ok = os.path.exists(label) and all(
+            glob.glob(j(d, m, '*.h5')) for m in ('step_deposit', 'hits', 'sensor'))
+        if ok and optical:
+            ok = bool(glob.glob(j(sd.get(f'goop_{readout}', ''), f'goop_{readout}',
+                                  b, f'goop_{readout}_{t}', 'sensor_optical',
+                                  '*.h5')))
+        if ok:
             out.append(t)
+    return out
+
+
+def _inherited_stage_dirs(data_root):
+    """``{stage: data dir}`` for the stages a derived dprod campaign inherits
+    (``inherit:`` in its frozen ``campaign.yaml``, beside ``data/``): their
+    files stay in the source campaign (``external_dir``). Empty for a campaign
+    that inherits nothing."""
+    import os
+    cfg = os.path.join(os.path.dirname(os.path.abspath(data_root)),
+                       'campaign.yaml')
+    if not os.path.isfile(cfg):
+        return {}
+    with open(cfg) as fh:
+        text = fh.read()
+    if 'external_dir' not in text:
+        return {}
+    try:
+        import yaml
+    except ImportError as e:
+        raise ImportError(
+            f"{cfg} inherits stages from another campaign; reading it needs "
+            "PyYAML (pip install pyyaml), or pass data_root as a list of "
+            "data/ directories") from e
+    stages = (yaml.safe_load(text) or {}).get('stages') or {}
+    return {name: os.path.join(st['external_dir'], 'data')
+            for name, st in stages.items()
+            if isinstance(st, dict) and st.get('external_dir')}
+
+
+def _first_root(data_root):
+    import os
+    if isinstance(data_root, (str, os.PathLike)):
+        return os.fspath(data_root)
+    return os.fspath(list(data_root)[0])
+
+
+def stage_dirs(data_root):
+    """``{stage directory name: the data/ directory holding it}``.
+
+    ``data_root`` is a dprod campaign's ``data/`` directory, or a list of
+    them (the first that has a stage wins). A derived campaign (dprod
+    ``inherit:``) holds only its own stages; the inherited ones are read
+    from their source campaign, as its ``campaign.yaml`` names it. Its own
+    stages always come from it: a derived campaign's labels are never the
+    source campaign's."""
+    import os
+    roots = [data_root] if isinstance(data_root, (str, os.PathLike)) \
+        else list(data_root)
+    out = {}
+    for r in roots:
+        r = os.fspath(r)
+        for name, d in _inherited_stage_dirs(r).items():
+            out.setdefault(name, d)
+        if os.path.isdir(r):
+            for name in sorted(os.listdir(r)):
+                if os.path.isdir(os.path.join(r, name)):
+                    out.setdefault(name, r)
     return out
 
 
@@ -698,6 +768,11 @@ def production_files(data_root, readout, tasks='*', bucket='*'):
         data/edepsim/<bucket>/edepsim_j<job>-<job>_step.h5  one per edep-sim job
         data/jaxtpc_<ro>/<bucket>/jaxtpc_<ro>_<task>/{sensor,hits,step_deposit}/*.h5
         data/supera_<ro>/<bucket>/supera_<ro>_<task>/supera_<ro>_<task>.h5
+        data/goop_<ro>/<bucket>/goop_<ro>_<task>/sensor_optical/*.h5  (optical)
+
+    ``data_root``: a ``data/`` directory or a list of them
+    (:func:`stage_dirs`); a derived campaign's inherited stages are read from
+    the campaign that made them.
 
     Returns ``{modality: sorted file paths}``. ``tasks``: a glob pattern on
     the task token (``'j000000-00000[0-4]'``) or a list of tokens / patterns;
@@ -705,17 +780,25 @@ def production_files(data_root, readout, tasks='*', bucket='*'):
     task merges several edep-sim jobs (``j000000-000004`` holds jobs 0-4, each
     its own step file): ``'step'`` lists the files of the matched tasks' jobs.
     The other modalities pair by the task token; an event's steps are
-    entry ``job_event`` of its job's step file, checked against ``event_id``."""
+    entry ``job_event`` of its job's step file, checked against ``event_id``.
+    ``'optical'`` (GOOP, one file per edep-sim job) pairs by ``event_id``."""
     import glob
     import os
     import re
     j = os.path.join
+    sd = stage_dirs(data_root)
+
+    def stage(name):
+        return j(sd.get(name, _first_root(data_root)), name)
     pats = [tasks] if isinstance(tasks, str) else list(tasks)
-    out = {m: set() for m in ('sensor', 'hits', 'step_deposit', 'label')}
+    out = {m: set() for m in ('sensor', 'hits', 'step_deposit', 'label',
+                              'optical')}
     for t in pats:
-        sim = j(data_root, f'jaxtpc_{readout}', bucket, f'jaxtpc_{readout}_{t}')
-        sup = j(data_root, f'supera_{readout}', bucket, f'supera_{readout}_{t}')
+        sim = j(stage(f'jaxtpc_{readout}'), bucket, f'jaxtpc_{readout}_{t}')
+        sup = j(stage(f'supera_{readout}'), bucket, f'supera_{readout}_{t}')
+        opt = j(stage(f'goop_{readout}'), bucket, f'goop_{readout}_{t}')
         out['label'].update(glob.glob(j(sup, f'supera_{readout}_{t}.h5')))
+        out['optical'].update(glob.glob(j(opt, 'sensor_optical', '*.h5')))
         for m in ('sensor', 'hits', 'step_deposit'):
             out[m].update(glob.glob(j(sim, m, '*.h5')))
     out = {m: sorted(v) for m, v in out.items()}
@@ -727,6 +810,6 @@ def production_files(data_root, readout, tasks='*', bucket='*'):
     jobs = {k for p in out['step_deposit']
             for k in jobs_of(os.path.dirname(os.path.dirname(p)))}
     out['step'] = sorted(
-        p for p in glob.glob(j(data_root, 'edepsim', bucket, 'edepsim_*_step.h5'))
+        p for p in glob.glob(j(stage('edepsim'), bucket, 'edepsim_*_step.h5'))
         if any(k in jobs for k in jobs_of(p)))
     return out
