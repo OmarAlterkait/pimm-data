@@ -18,8 +18,9 @@ entry's own ``event_id`` is checked on read.
 import os
 import re
 
-import h5py
 import numpy as np
+
+from .._shard_meta import EventFiles
 
 _JOBS = re.compile(r'j(\d{6})-(\d{6})')
 
@@ -49,7 +50,7 @@ class EdepSimStepReader:
                     raise ValueError(f'edep-sim job {job} in two step files: '
                                      f'{self.h5_files[self._file_of_job[job]]}, {p}')
                 self._file_of_job[job] = i
-        self._open, self._pid = {}, None
+        self._open, self._pid = None, None
 
     def has_jobs(self, job_ids):
         """Boolean mask: which ``job_ids`` some step file holds."""
@@ -78,20 +79,14 @@ class EdepSimStepReader:
         return d
 
     def _file(self, fi):
-        """The open handle of file ``fi``, opened on first use in this
-        process (handles are not shared across a fork)."""
+        """The handle of file ``fi``, opened on first use in this process
+        (handles are not shared across a fork); at most
+        :data:`~pimm_data._shard_meta.MAX_OPEN` stay open."""
         if self._pid != os.getpid():
-            self._open, self._pid = {}, os.getpid()
-        f = self._open.get(fi)
-        if f is None:
-            f = self._open[fi] = h5py.File(self.h5_files[fi], 'r',
-                                           libver='latest', swmr=True)
-        return f
+            self._open, self._pid = EventFiles(self.h5_files), os.getpid()
+        return self._open[fi]
 
     def close(self):
-        for f in self._open.values():
-            try:
-                f.close()
-            except Exception:
-                pass
-        self._open = {}
+        if self._open is not None and self._pid == os.getpid():
+            self._open.close()
+        self._open = None

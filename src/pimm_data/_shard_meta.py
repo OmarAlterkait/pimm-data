@@ -13,6 +13,7 @@ cached; an open failure propagates so the caller can fall back.
 """
 
 import os
+from collections import OrderedDict
 
 import numpy as np
 import h5py
@@ -158,21 +159,31 @@ def read_shard_meta(path):
     return meta
 
 
+MAX_OPEN = 16
+
+
 class EventFiles:
-    """One h5py handle per shard, opened on first use and kept.
+    """Lazy h5py handles for a reader's shards, at most ``max_open`` open.
 
     Positionally aligned with ``h5_files`` / ``indices``. A shard with no
     events (one that failed to open during the index build: a dangling
     symlink, a corrupt file) is ``None`` and never opened, so it cannot take
     the reader down (F17). A shard that contributes events but cannot be
-    opened raises when first read. Opening lazily keeps a worker's handles to
-    the shards it reads (a campaign has thousands of files)."""
+    opened raises when first read. Handles open on first use; opening one
+    more than ``max_open`` first closes the least recently used, so the
+    memory held by open files (HDF5 metadata and chunk caches) stays bounded
+    however many shards a pass reads (a campaign has thousands)."""
 
-    def __init__(self, h5_files, indices):
+    def __init__(self, h5_files, indices=None, max_open=MAX_OPEN):
+        if not isinstance(max_open, int) or max_open < 1:
+            raise ValueError(f'EventFiles: max_open={max_open} must be an '
+                             'int >= 1')
         self._paths = list(h5_files)
+        indices = () if indices is None else indices
         self._empty = [i < len(indices) and len(indices[i]) == 0
                        for i in range(len(self._paths))]
-        self._open = {}
+        self.max_open = max_open
+        self._open = OrderedDict()
 
     def __len__(self):
         return len(self._paths)
@@ -181,13 +192,21 @@ class EventFiles:
         if self._empty[i]:
             return None
         f = self._open.get(i)
-        if f is None:
-            f = self._open[i] = h5py.File(self._paths[i], 'r',
-                                          libver='latest', swmr=True)
+        if f is not None:
+            self._open.move_to_end(i)
+            return f
+        if len(self._open) >= self.max_open:
+            self._open.popitem(last=False)[1].close()
+        f = self._open[i] = h5py.File(self._paths[i], 'r',
+                                      libver='latest', swmr=True)
         return f
 
     def __iter__(self):
         return (self[i] for i in range(len(self)))
+
+    @property
+    def n_open(self):
+        return len(self._open)
 
     def close(self):
         for f in self._open.values():
@@ -195,7 +214,7 @@ class EventFiles:
                 f.close()
             except Exception:
                 pass
-        self._open = {}
+        self._open = OrderedDict()
 
 
 def open_event_files(h5_files, indices):
