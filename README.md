@@ -107,7 +107,9 @@ batch = next(iter(loader))
 > **`labels=`** reads the labels. JAXTPC (pysupera's label file): name the per-point labels wanted —
 > classes `segment_motif`, `segment_pid`; ids `instance_fragment`,
 > `instance_particle`, `instance_interaction` (`'all'` is these five), or a level
-> (`'pysupera'`, `'fragment'`, `'particle'`, `'interaction'`). Object properties
+> (`'pysupera'`, `'fragment'`, `'particle'`, `'interaction'`). Request
+> `segment_fragment` explicitly for the fragment's own semantic class.
+> Object properties
 > (`segment_pdg`, `is_primary`, `momentum`, `vertex`) are `particle` / `interaction`
 > table columns, broadcast to points only when named. `Collect` picks the target.
 > LUCiD: `labels=True` attaches `segment`/`instance`. See docs/LABELS.md.

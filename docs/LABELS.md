@@ -50,13 +50,20 @@ interaction: label columns
 ```
 
 `labels=` writes the keys it names, under the PILArNet names pimm's heads read.
-The per-point labels are five: classes `segment_motif` (shower, track, michel,
+The five default per-point labels are classes `segment_motif` (shower, track, michel,
 delta, le), `segment_pid` (photon, electron, muon, pion, proton, le); ids
 `instance_fragment`, `instance_particle`, `instance_interaction` (`labels='all'`).
 `segment_pdg`, `is_primary`, `momentum` and `vertex` are properties of a particle
 or an interaction: their values are `particle` / `interaction` table columns,
 reached through a point's instance id, and broadcast to points only when named.
 None of them is "the" target: `Collect` picks.
+
+For step or hit segmentation, request `labels=('segment_fragment', 'segment_motif')`
+to compare the fragment's own shape with its host particle's class. Both use
+shower 0, track 1, Michel 2, delta 3, LE 4 and unlabelled -1. A shower fragment
+from a Michel electron has `segment_fragment=0` and `segment_motif=2`.
+The fragment class comes from `particle.fragment_sem_type` before LE instance
+IDs are masked. It is opt-in and leaves `'all'` and the `'fragment'` level unchanged.
 
 Levels (`_resolve.LEVELS`):
 
@@ -69,7 +76,7 @@ Levels (`_resolve.LEVELS`):
 
 - **Fragments.** `instance_fragment` is the fragment row of a point's group;
   `particle.fragment_instance` maps a fragment to its instance.
-- **Classes.** The instance's semantic type, or le for a point of an LE
+- **Panoptic classes.** The instance's semantic type, or le for a point of an LE
   fragment (motif and PID alike).
 - **LE (low-energy) points** stay as input with class le. With `le_is_stuff`
   (default), each level takes its stuff from its own class: -1 in

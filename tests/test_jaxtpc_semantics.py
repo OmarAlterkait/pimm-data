@@ -124,3 +124,31 @@ def test_in_window_only_keeps_the_in_window_steps(jaxtpc_data_root):
     assert 0 < keep.sum() < len(keep)
     np.testing.assert_array_equal(b['coord'], a['coord'][keep])
     np.testing.assert_array_equal(b['group'], a['group'][keep])
+
+
+def test_fragment_class_is_opt_in():
+    """A Michel's shower fragment keeps its own shape and its host motif."""
+    from pimm_data import _resolve
+
+    assert 'segment_fragment' not in _resolve.expand('all')
+    assert _resolve.expand('fragment') == ('segment_motif', 'instance_fragment')
+    keys = _resolve.expand(('segment_fragment', 'fragment'))
+    data = {
+        'particle': dict(fragment_sem_type=np.array([4, 1, 5, 3, 6]),
+                         fragment_instance=np.array([0, 0, 0, 3, -1]),
+                         instance_sem_type=np.array([4, -1, -1, 3, -1]),
+                         parent=np.arange(5), pdg=np.full(5, 11),
+                         start_mom=np.zeros((5, 3)), first_mom=np.zeros((5, 3))),
+        'group': dict(fragment=np.array([0, 1, 2, 3, 4, -1]),
+                      _roles={'fragment': ('ref', 'particle')}),
+    }
+    for resolver in (_resolve.resolve, _resolve.resolve_by_group):
+        for stuff in (True, False):
+            hits = data['hits'] = dict(group=np.array([0, 1, 2, 3, 4, 5, -1]),
+                                       _roles={'group': ('ref', 'group')})
+            resolver(data, 'hits', keys, le_is_stuff=stuff)
+            np.testing.assert_array_equal(hits['segment_fragment'].ravel(),
+                                          [2, 0, 4, 3, -1, -1, -1])
+            np.testing.assert_array_equal(hits['segment_motif'].ravel(),
+                                          [2, 2, 4, 3, -1, -1, -1])
+            assert hits['instance_fragment'][2, 0] == (-1 if stuff else 2)
