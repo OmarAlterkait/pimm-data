@@ -56,7 +56,7 @@ from .readers._base import ShardReaderBase
 from ._dataset_base import ShardEventDataset
 
 # Plane-geometry registry (loaded from a JAXTPC-exported config JSON)
-from .geometry import load_plane_registry, dataset_geometry_kwargs
+from .geometry import load_plane_registry, dataset_geometry_kwargs, pixel_hits_to_mm
 
 # Flat-prefixed batch boundary helpers (REDESIGN)
 from .batch_ops import to_batched_coords, split_event
@@ -112,6 +112,7 @@ __all__ = [
     "BatchTransformMixin",
     "load_plane_registry",
     "dataset_geometry_kwargs",
+    "pixel_hits_to_mm",
     # flat-prefixed batch boundary helpers (REDESIGN)
     "to_batched_coords",
     "split_event",
