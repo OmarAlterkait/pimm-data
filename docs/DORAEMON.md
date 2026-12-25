@@ -107,3 +107,24 @@ WAND's step also carries a per-segment track id, and its labels hang off Geant4
 tracks (`per_track` -> `per_particle`). Here labels hang off JAXTPC groups,
 because pysupera labels groups; `track_id` is on each step for joins to the
 mctruth file only.
+
+### Pixel hit centres in millimetres
+
+For a pixel event, use the geometry of its matching nominal label shard.
+The helper preserves the raw cloud and returns an aligned array in nominal
+drift coordinates. Apply it before transforms that change readout indices.
+
+```python
+import json
+import h5py
+from pimm_data import pixel_hits_to_mm
+
+with h5py.File(label_path, "r") as labels:
+    geometry = json.loads(labels.attrs["pixel_geometry"])
+xyz_mm = pixel_hits_to_mm(event["hits"], geometry)
+```
+
+As in [JAXTPC](https://github.com/DeepLearnPhysics/JAXTPC/blob/main/tools/apparent.py),
+each integer index identifies a bin. Its centre sits half a bin past the
+lower edge. A hit at the reference tick lies half a tick inward from the
+anode. Continuous particle endpoints need no half-bin adjustment.
