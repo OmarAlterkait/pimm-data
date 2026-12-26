@@ -111,7 +111,10 @@ class JAXTPCDataset(ShardEventDataset):
         ``segment_motif`` (shower, track, michel, delta, le), ``segment_pid``
         (photon, electron, muon, pion, proton, le); ids ``instance_fragment``,
         ``instance_particle`` (rows of ``particle``), ``instance_interaction``
-        (rows of ``interaction``). Object properties broadcast to points,
+        (rows of ``interaction``). Request ``segment_fragment`` explicitly
+        for the fragment's own class in the same vocabulary as
+        ``segment_motif`` (the instance class except on LE fragments).
+        Object properties broadcast to points,
         only when named: ``segment_pdg``, ``is_primary``, ``momentum``,
         ``vertex`` (``(N, 3)``). The tables (``particle``, ``interaction``)
         come with any of them.
