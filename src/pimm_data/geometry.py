@@ -12,8 +12,8 @@ the sensor reader surfaces), with per-plane ``n_wires``/``n_ticks``/``pedestal``
 
 The bundled JSON is a convenience default, not a commitment: ``_resolve`` takes
 any path and only falls back to ``data/``. A consumer with its own detector
-passes its own export. ``add_intrinsic_noise`` and ``digitize`` used to be named
-here; they are helix's forward model now and read the same registry from there.
+passes its own export. The noise stages (:mod:`pimm_data.detector_transforms`,
+``AddNoise`` / ``Digitize``) read ``wire_lengths`` and ``pedestal`` from it.
 """
 
 import json
@@ -74,3 +74,41 @@ def dataset_geometry_kwargs(path):
         wlbp[label] = _wire_lengths(e['wire_lengths_m'], nw)  # full array
     return dict(num_time_steps=int(d['num_time_steps']), n_wires_per_plane=nwbp,
                 pedestal_per_plane=pbp, wire_lengths_per_plane=wlbp)
+
+
+def pixel_hits_to_mm(hits, pixel_geometry):
+    """Project a JAXTPC pixel hit cloud to nominal (x, y, z) in mm.
+
+    Pass the raw dataset hits and the decoded `pixel_geometry` attribute
+    of the matching label shard, indexed by volume. The hit plane ids
+    index the cloud's plane names, not necessarily the volume numbers.
+
+    All three readout indices denote bins. Use their centres, as in
+    JAXTPC tools/apparent.py, subtracting the event reference tick once.
+    This does not correct for interaction time or modify continuous truth
+    positions. The original cloud is unchanged.
+    """
+    if hits['readout_type'] != 'pixel':
+        raise ValueError("Expected pixel hits")
+    coord = np.asarray(hits['coord'], dtype=np.float64)
+    plane = np.asarray(hits['plane_id']).reshape(-1)
+    names = hits['planes']
+    if coord.shape != (len(plane), 3) or not np.isfinite(coord).all():
+        raise ValueError("Expected finite (py, pz, tick) coordinates")
+    if (not np.issubdtype(plane.dtype, np.integer)
+            or np.any(plane < 0) or np.any(plane >= len(names))):
+        raise ValueError("Invalid pixel plane index")
+
+    xyz = np.empty_like(coord)
+    for i, name in enumerate(names):
+        volume = canonical_plane_id(name)
+        if volume < 0 or not name.endswith('_Pixel'):
+            raise ValueError(f"Invalid pixel plane name: {name}")
+        g = pixel_geometry[volume]
+        mask = plane == i
+        py, pz, tick = coord[mask].T
+        drift = (tick - g['reference_tick'] + 0.5) * g['mm_per_tick']
+        xyz[mask, 0] = g['x_anode_mm'] - g['drift_direction'] * drift
+        xyz[mask, 1] = g['y_min_mm'] + (py + 0.5) * g['pitch_mm']
+        xyz[mask, 2] = g['z_min_mm'] + (pz + 0.5) * g['pitch_mm']
+    return xyz

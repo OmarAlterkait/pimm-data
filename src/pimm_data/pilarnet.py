@@ -14,6 +14,7 @@ import logging
 from torch.utils.data import Dataset
 from typing import Literal
 from .builder import DATASETS
+from ._shard_meta import EventFiles
 from .transform import Compose, TRANSFORMS, split_pipeline
 
 _log = logging.getLogger(__name__)
@@ -188,10 +189,8 @@ class PILArNetH5Dataset(Dataset):
         )
 
     def h5py_worker_init(self):
-        """Initialize h5py files for each worker."""
-        self.h5data = []
-        for h5_file in self.h5_files:
-            self.h5data.append(h5py.File(h5_file, mode="r", libver="latest", swmr=True))
+        """Lazy handles for this worker, at most ``MAX_OPEN`` open."""
+        self.h5data = EventFiles(self.h5_files, self.indices)
         self.initted = True
 
     def get_data(self, idx):
@@ -593,8 +592,7 @@ class PILArNetH5Dataset(Dataset):
     def __del__(self):
         """Clean up open h5 files."""
         if hasattr(self, "initted") and self.initted:
-            for h5_file in self.h5data:
-                h5_file.close()
+            self.h5data.close()
 
 def map_instance_ids(instance_ids_array):
     """Map instance ids to new ids.

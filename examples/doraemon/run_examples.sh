@@ -13,6 +13,10 @@ for ex in step_labl hits_labl step_hits_labl keypoints no_labl; do
   echo \"===== \$ex ($RO)\"
   python \$ex.py $RO
 done
+if [ $RO = wire ]; then
+  echo \"===== sensor_noise\"
+  python sensor_noise.py
+fi
 if [ $RO = pixel ]; then
   echo \"===== sensor_labl\"
   python sensor_labl.py

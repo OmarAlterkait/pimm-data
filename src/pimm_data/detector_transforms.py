@@ -7,27 +7,24 @@ unmapped values. Typical use: after loading with
 ``labels=('segment_pdg',)`` (raw PDG codes), remap to a task-specific set
 of class indices before loss. Works for any int-valued segment column.
 
-``Densify`` / ``AddNoise`` / ``Digitize``: the dense sensor-modality chain. The
-full forward path mirrors production ``make_noisy``::
-
-    Apply(on='sensor', transforms=[
-        dict(type='Densify'),    # sparse COO -> dense (n_wires, n_ticks)
-        dict(type='AddNoise'),   # img += generate_noise(...)  (incoherent/coherent)
-        dict(type='Digitize'),   # round(img+pedestal).clip(0, adc_max) - pedestal
-    ])
-
-All three operate on the ``sensor`` sub-dict — wrap them in
-``Apply(on='sensor', transforms=[...])``.
+``Densify``: sparse COO sensor planes -> dense ``(n_wires, n_ticks)`` grids, on
+a per-event ``sensor`` sub-dict (inside ``Apply(on='sensor', ...)``) or, after
+``Collect``, on the collated batch. ``AddNoise`` / ``Digitize``: detector noise
+and the ADC on the collated dense grids (batch transforms, at the end of this
+file); ``sensor_tail(noise=...)`` is the whole dense tail.
 """
 
 import copy
 import hashlib
 import random
+import warnings
 
 import numpy as np
 import torch
 
-from . import _roles
+from . import _roles, noise
+from .batch_transforms import content_seed
+from .geometry import load_plane_registry
 from .transform import TRANSFORMS, Compose
 from .utils.pdg import MOTIF_MAP, PID_MAP
 
@@ -599,3 +596,131 @@ class Densify:
         if '_roles' in batch:
             batch['_roles'] = {**batch['_roles'], pfx + self.dense_key: _roles.EVENT}
         return batch
+
+
+# ── noise and the ADC on the dense wire sensor (batch transforms) ───────────────
+# The JAXTPC sensor files are noise-free. After Collect, sensor_tail(noise=True)
+# is ToDevice -> Densify -> AddNoise -> Digitize: the batch carries ``dense``
+# (the clean planes) and ``noisy`` (noise + 12-bit ADC), {plane_gid: (B, W, T)}.
+# The model is pimm_data.noise, a verbatim copy of helix helix/tpc/noise.py
+# (helix pins the two equal): incoherent (shaped series + white, by wire length)
+# plus coherent per 64-wire group (coh_ratio x the plane's median intrinsic RMS,
+# per-group log-normal spread coh_group_sigma). Device-agnostic: they run where
+# the grids are. Seeds per event: content_seed(name, base_seed, _epoch, _rank),
+# so an event's noise does not depend on its batch position and a new epoch is a
+# new realisation (reproducible on one device type, not across devices).
+
+DEFAULT_GEOM = 'cubic_wireplane_geometry.json'
+
+
+def _registry(geom):
+    """A registry dict as is; a JSON path (default the packaged one) loaded."""
+    geom = DEFAULT_GEOM if geom is None else geom
+    return load_plane_registry(geom) if isinstance(geom, str) else geom
+
+
+def _seeds(batch, base_seed, n):
+    names = batch.get('name')
+    names = [names] if isinstance(names, str) else names
+    if not names:
+        warnings.warn("AddNoise: the batch has no 'name'; seeding by batch position, which "
+                      "is not reproducible across shuffles. Collect passes 'name' through.",
+                      RuntimeWarning, stacklevel=3)
+        names = [f'_idx{i}' for i in range(n)]
+    epoch, rank = (int(batch.get(k, 0)) for k in ('_epoch', '_rank'))
+    return [content_seed(nm, base_seed, epoch, rank) for nm in names]
+
+
+def _grids(batch, key, who):
+    grids = batch.get(key)
+    if not grids:
+        raise KeyError(f"{who}: no {key!r} in the batch; put Densify before it")
+    return grids
+
+
+@TRANSFORMS.register_module()
+class AddNoise:
+    """Detector noise on the dense grids ``batch[key]``, written to
+    ``batch[out_key]``; ``batch[key]`` stays clean. ``out_key=key`` noises in
+    place (explicit opt-in).
+
+    coherent, incoherent : the two components.
+    coh_ratio : median coherent RMS over the plane's median intrinsic RMS.
+    coh_group_sigma : sd of log of the per-group coherent level.
+    spectrum : the series spectrum, ``'microboone'`` (measured, packaged) or
+        ``(freqs_hz, amps)``; ``None`` is white.
+    Group size (64) and ENC (0.90, 0.79, 0.22) are :mod:`pimm_data.noise` defaults.
+    """
+
+    scope = 'batch'
+
+    def __init__(self, geom=None, *, coherent=True, incoherent=True,
+                 coh_ratio=noise.DEFAULT_COH_RATIO,
+                 coh_group_sigma=noise.DEFAULT_COH_GROUP_SIGMA,
+                 spectrum=noise.DEFAULT_SERIES_SPECTRUM, base_seed=0,
+                 key='dense', out_key='noisy'):
+        self.geom = _registry(geom)
+        self.key, self.out_key = key, out_key
+        self.base_seed = int(base_seed)
+        self.kw = dict(coherent=bool(coherent), incoherent=bool(incoherent),
+                       coh_ratio=float(coh_ratio), coh_group_sigma=float(coh_group_sigma),
+                       series_spectrum=noise.resolve_series_spectrum(spectrum))
+
+    def __call__(self, batch):
+        grids = _grids(batch, self.key, 'AddNoise')
+        for gid, g in grids.items():
+            e = self.geom.get(int(gid))
+            if e is None or tuple(g.shape[1:]) != (e['n_wires'], e['n_ticks']):
+                raise ValueError(f"AddNoise: plane {gid} is {tuple(g.shape[1:])}, the "
+                                 f"geometry's {e and (e['n_wires'], e['n_ticks'])}")
+        seeds = _seeds(batch, self.base_seed, next(iter(grids.values())).shape[0])
+        inplace = self.out_key == self.key
+        out = {int(g): (x if inplace else x.clone()).float() for g, x in grids.items()}
+        batch[self.out_key] = noise.add_intrinsic_noise(out, self.geom, seeds=seeds, **self.kw)
+        return batch
+
+
+@TRANSFORMS.register_module()
+class Digitize:
+    """The ADC on ``batch[key]`` in place: ``round(x + pedestal)`` clipped to
+    ``n_bits``, minus the pedestal (integer ADC codes, baseline 0)."""
+
+    scope = 'batch'
+
+    def __init__(self, geom=None, *, n_bits=12, key='noisy'):
+        self.geom, self.key, self.n_bits = _registry(geom), key, int(n_bits)
+
+    def __call__(self, batch):
+        grids = _grids(batch, self.key, 'Digitize')
+        batch[self.key] = noise.digitize(
+            grids, {int(g): self.geom[int(g)]['pedestal'] for g in grids}, n_bits=self.n_bits)
+        return batch
+
+
+def sensor_tail(noise=False, *, device='cuda', geom=None, modality=None):
+    """The transforms after a ``Collect(part='sensor', keys=('wire', 'time',
+    'value', 'plane_gid'))``: ``ToDevice -> Densify [-> AddNoise -> Digitize]``,
+    as config dicts.
+
+    noise : False (the clean sensor only), True (the default model), or a dict
+        of ``AddNoise`` arguments (``coh_ratio``, ``coherent``, ``base_seed``, ...).
+    device : where the grids are built and noised (``'cuda'``, ``'cpu'``).
+    geom : plane registry or geometry JSON; default the packaged doraemon one.
+    modality : the Collect prefix: None after ``Collect(part='sensor')`` (bare
+        keys), ``'sensor'`` after ``Collect(parts={'sensor': ..., ...})``.
+
+    The batch carries ``dense``, the clean sensor, always; with noise also
+    ``noisy``, the same planes with the noise and the ADC (``sensor_dense`` /
+    ``sensor_noisy`` with ``modality='sensor'``).
+    """
+    geom = _registry(geom)
+    kw = {} if noise is True else dict(noise or {})
+    pfx = f'{modality}_' if modality else ''
+    out = [dict(type='ToDevice', device=device),
+           dict(type='Densify', geom=geom, modality=modality)]
+    if noise:
+        kw.setdefault('key', pfx + 'dense')
+        key = kw.setdefault('out_key', pfx + 'noisy')
+        out += [dict(type='AddNoise', geom=geom, **kw),
+                dict(type='Digitize', geom=geom, key=key)]
+    return out

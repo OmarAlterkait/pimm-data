@@ -144,8 +144,8 @@ _FRAG = ('_fragment',)
 #: ``segment_*``, ids ``instance_*`` (rows of ``particle``, or of
 #: ``interaction`` for ``instance_interaction``).
 #:
-#: Only the first five are per-point labels (a class or an instance per point:
-#: the panoptic information pysupera gives). The last four are properties of a
+#: POINT_LABELS keeps the five standard targets. Request segment_fragment
+#: explicitly for the fragment's own shape. The last four are properties of a
 #: particle or an interaction, broadcast to its points: the objects' own values
 #: are table columns (``particle.pdg``, ``is_primary``, ``momentum_start`` /
 #: ``momentum_first``; ``interaction.vertex``), reached from any point through
@@ -155,6 +155,7 @@ _FRAG = ('_fragment',)
 PRESETS = {
     'pilarnet': {
         'segment_motif': (_FRAG + ('motif',), -1),
+        'segment_fragment': (_FRAG + ('fragment_sem_type',), -1),
         'segment_pid': (_INST + ('pid',), -1),
         'segment_pdg': (_INST + ('pdg',), -1),     # raw, for RemapSegment
         'instance_fragment': (_FRAG, -1),
@@ -202,7 +203,7 @@ def expand(labels, preset='pilarnet'):
     level's (class, instance) pair — ``'pysupera'`` (pysupera's panoptic
     target) is ``('segment_motif', 'instance_particle')``, ``'particle'`` is
     ``('segment_pid', 'instance_particle')``. ``'all'`` is the five per-point
-    labels (:data:`POINT_LABELS`); the broadcast object keys (``segment_pdg``,
+    labels (:data:`POINT_LABELS`); ``segment_fragment`` and the object keys (``segment_pdg``,
     ``is_primary``, ``momentum``, ``vertex``) only when named."""
     if labels == 'all':
         return tuple(k for k in POINT_LABELS if k in PRESETS[preset])
@@ -299,6 +300,8 @@ def _value(data, on, out, preset, momentum):
     path, fill = PRESETS[preset][out]
     path = tuple(p.format(momentum=momentum) for p in path)
     v = follow(data, on, path, fill=fill)
+    if out == 'segment_fragment':
+        return motif_of_sem(v)
     if v.dtype.kind == 'f':
         return np.nan_to_num(v, nan=fill).astype(np.float32)
     v = v.astype(np.int32)

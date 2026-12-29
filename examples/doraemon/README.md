@@ -57,6 +57,8 @@ bash examples/doraemon/run_examples.sh wire      # or pixel: every example below
 | `keypoints.py` | step | `'all'` | particle, fragment and vertex keypoints in 3D |
 | `sensor_labl.py` | sensor (pixel) | `('pysupera',)` | the pixel image with a label per cell (`sensor_group=True`) |
 | `no_labl.py` | step + hits + sensor | none | self-supervised; step and hits still linked by `group` |
+| `sensor_noise.py` | step + hits + sensor (wire) | `('pysupera',)` | `noise=True`: step and hits with labels, plus the sensor as dense planes on the GPU, clean (`sensor_dense`) and with detector noise and the ADC (`sensor_noisy`) |
+| `plot_sensor_noise.py` | sensor (wire) | none | pictures with JAXTPC's viewer (`visualize_wire_signals`; needs JAXTPC on `PYTHONPATH`): per event the loaded sparse sensor, `dense` and `noisy`, and the busiest wire per plane |
 
 Each one prints one event's parts and a collated batch (or the keypoints).
 Single example: `PYTHONPATH=<repo>/src:examples/doraemon python examples/doraemon/hits_labl.py pixel`.
@@ -69,6 +71,13 @@ root = '/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data'
 ds = JAXTPCDataset(root, 'wire', tasks='j00000*',
                    modalities=('step', 'hits'), labels='all', keypoints=('all', 'fragment'))
 ```
+
+Noise: the sensor files are noise-free. `dataset('wire', modalities=('sensor',), noise=True)`
+(or, in a config, `transform=[Collect(part='sensor', keys=('wire', 'time', 'value',
+'plane_gid')), *pimm_data.sensor_tail(noise=True)]`) gives batches with `dense` (clean)
+and `noisy` (noise + 12-bit ADC), `{plane_gid: (B, n_wires, n_ticks)}` on the GPU; iterate
+with `pimm_data.EventLoader` (it runs the tail). `noise=dict(coh_ratio=..., coherent=False,
+...)` sets the model (`pimm_data.AddNoise`).
 
 Training recipe (data half): `configs/jaxtpc/final_panoptic.py`, 3D panoptic on step with
 pysupera's target (`DORAEMON_ROOT`, `DORAEMON_READOUT`).

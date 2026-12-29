@@ -86,3 +86,17 @@ def test_pixel_hits_charge_is_signed_and_scaled(jaxtpc_pixel_data_root):
     np.testing.assert_allclose(q, raw * scale, rtol=1e-6)
     assert gid.min() >= 0
     assert (q < 0).sum() == (raw < 0).sum()
+
+
+def test_pixel_fragment_class(jaxtpc_pixel_data_root):
+    event = _ds(jaxtpc_pixel_data_root, modalities=('step', 'hits'),
+                labels=('segment_fragment', 'instance_fragment'),
+                le_is_stuff=False)[0]
+    codes = event['particle']['fragment_sem_type']
+    classes = np.array([-1, 0, 1, 3, 2, 4, -1])
+    for name in ('step', 'hits'):
+        part = event[name]
+        ids = part['instance_fragment']
+        expected = np.where(ids >= 0, classes[codes[ids]], -1)
+        assert part['segment_fragment'].dtype == np.int32
+        np.testing.assert_array_equal(part['segment_fragment'], expected)
