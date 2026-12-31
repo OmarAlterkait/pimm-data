@@ -33,7 +33,7 @@ revision: the API still changes between minor versions.
 ```python
 from pimm_data import JAXTPCDataset
 
-root = "/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data"
+root = "/sdf/data/neutrino/omara/doraemon_campaigns/prod_doraemon_2026_f3_1M_v2/data"
 ds = JAXTPCDataset(root, "wire", tasks="*",
                    modalities=("step", "hits"),
                    labels=("segment_motif", "instance_fragment"))
@@ -52,6 +52,15 @@ from pimm_data import LUCiDDataset
 ds = LUCiDDataset(data_root="/path/to/wc_data", modalities=("sensor",))
 sample = ds.get_data(0)
 print(sample["sensor"].keys())   # coord, energy, time, sensor_idx
+```
+
+### Load charge and light together
+
+```python
+ds = JAXTPCDataset(root, "wire", tasks="j000000-000004",
+                   modalities=("hits", "light"), labels="all")
+sample = ds.get_data(0)
+print(sample["light"].keys())    # pmt_id, t0_ns, length, pe, instance, adc, instance_interaction
 ```
 
 ### Load an Optical (PMT light) dataset
@@ -76,7 +85,7 @@ from torch.utils.data import DataLoader
 from pimm_data import JAXTPCDataset, collate_fn
 
 ds = JAXTPCDataset(
-    "/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data", "wire",
+    "/sdf/data/neutrino/omara/doraemon_campaigns/prod_doraemon_2026_f3_1M_v2/data", "wire",
     modalities=("step",),
     labels=("segment_motif",),          # pysupera's label; per-point motif class
     transform=[

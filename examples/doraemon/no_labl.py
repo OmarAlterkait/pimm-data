@@ -12,6 +12,6 @@ from site_doraemon import dataset
 import _show
 
 ro = sys.argv[1] if len(sys.argv) > 1 else 'wire'
-ds = dataset(ro, modalities=('step', 'hits', 'sensor'), labels=None, split='train')
+ds = dataset(ro, modalities=('step', 'hits', 'sensor'), labels=None, split='demo')
 print(f'{len(ds)} events ({ro}); one event:')
 _show.event(ds.get_data(0))

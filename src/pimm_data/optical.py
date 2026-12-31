@@ -45,8 +45,8 @@ chunk boundaries in the packed ``adc``)::
 
 A dprod campaign's GOOP files (stages 4A/4B, ``event_NNN`` groups stamped
 with ``/dprod/events``): ``files=production_files(root, readout)['optical']``.
-Each event's campaign ``event_id`` (the key to its charge readout) is
-``ds.sensor_reader.event_id_of(ds.data_list[i])``.
+For the light together with the same event's charge and labels, use
+:class:`~pimm_data.jaxtpc.JAXTPCDataset` with ``'light'`` in ``modalities``.
 
 Registered in :data:`pimm_data.DATASETS`.
 """
@@ -56,6 +56,22 @@ import numpy as np
 from .builder import DATASETS
 from ._dataset_base import ShardEventDataset
 from .readers.optical_sensor import OpticalSensorReader, OpticalEastWestReader
+
+
+def light_cloud(raw, part):
+    """Per-chunk light cloud named ``part``: clean named columns + packed
+    ``adc`` as the second (sample) row-space; ``instance`` = group id."""
+    return {
+        'pmt_id': raw['pmt_id'],
+        't0_ns': raw['t0_ns'],
+        'length': raw['length'],
+        'pe': raw['pe'][:, None].astype(np.float32),
+        'instance': raw['instance'],
+        'adc': raw['adc'],
+        # adc is the packed sample row-space (REDESIGN §3); stamped here so
+        # the Collect config only needs keys= + the wave_offset entry.
+        '_roles': {'adc': ('instance', f'{part}_wave_offset')},
+    }
 
 
 @DATASETS.register_module()
@@ -123,21 +139,6 @@ class OpticalDataset(ShardEventDataset):
             'split': self.split if isinstance(self.split, str) else 'custom',
         }
         if self.sensor_reader is not None:
-            data['sensor'] = self._build_sensor(
-                self.sensor_reader.read_event(real_idx))
+            data['sensor'] = light_cloud(
+                self.sensor_reader.read_event(real_idx), 'sensor')
         return data
-
-    def _build_sensor(self, raw):
-        """Per-chunk light cloud: clean named columns + packed ``adc`` as the
-        second (sample) row-space; ``instance`` = group id."""
-        return {
-            'pmt_id': raw['pmt_id'],
-            't0_ns': raw['t0_ns'],
-            'length': raw['length'],
-            'pe': raw['pe'][:, None].astype(np.float32),
-            'instance': raw['instance'],
-            'adc': raw['adc'],
-            # adc is the packed sample row-space (REDESIGN §3); stamped here so
-            # the Collect config only needs keys= + the wave_offset entry.
-            '_roles': {'adc': ('instance', 'sensor_wave_offset')},
-        }

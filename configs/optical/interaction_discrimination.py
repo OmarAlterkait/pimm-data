@@ -17,11 +17,19 @@ Expected batch after collate_fn:
 """
 import os
 
-# label schema (doraemon): /sdf/data/neutrino/doraemon/optical_test_00_00_02,
-# dataset_name='test_00_00_02_pixel'. east/west (light_output.h5): schema='east_west'.
-_data_root = os.environ.get("OPTICAL_DATA_ROOT",
-                            "/sdf/data/neutrino/doraemon/optical_test_00_00_02")
-_dataset_name = os.environ.get("OPTICAL_DATASET_NAME", "test_00_00_02_pixel")
+from pimm_data import campaign_tasks, production_files
+
+_root = os.environ.get(
+    "DORAEMON_ROOT",
+    "/sdf/data/neutrino/omara/doraemon_campaigns/prod_doraemon_2026_f3_1M_v2/data")
+_ro = os.environ.get("DORAEMON_READOUT", "wire")
+# split by task (1,000 events each): the last task whose light is written is val
+_tasks = campaign_tasks(_root, _ro, optical=True) if os.path.isdir(_root) else []
+
+
+def _files(tasks):
+    return production_files(_root, _ro, tasks=tasks)["optical"] if tasks else None
+
 
 _collect = dict(type="Collect", parts={
     "sensor": dict(
@@ -39,11 +47,11 @@ data = dict(
     num_classes=None,                  # TODO: number of interaction/operator classes
     ignore_index=-1,
     names=None,
-    train=dict(type="OpticalDataset", data_root=_data_root, split="",
-               dataset_name=_dataset_name, schema="label", modalities=("sensor",),
+    train=dict(type="OpticalDataset", files=_files(_tasks[:-1]), split="",
+               schema="label", modalities=("sensor",),
                transform=train_transform, max_len=-1),
-    val=dict(type="OpticalDataset", data_root=_data_root, split="",
-             dataset_name=_dataset_name, schema="label", modalities=("sensor",),
+    val=dict(type="OpticalDataset", files=_files(_tasks[-1:]), split="",
+             schema="label", modalities=("sensor",),
              transform=test_transform, max_len=1000),
 )
 

@@ -17,7 +17,7 @@ from pimm_data._keypoints import KINDS
 from site_doraemon import dataset
 
 ro = sys.argv[1] if len(sys.argv) > 1 else 'wire'
-ds = dataset(ro, modalities=('step',), labels='all', split='train',
+ds = dataset(ro, modalities=('step',), labels='all', split='demo',
              keypoints=('all', 'fragment'))
 x = ds.get_data(0)['step']
 print(f'{len(ds)} events ({ro}); event 0: {len(x["coord"])} steps, '

@@ -36,6 +36,7 @@ Each is deterministic given its seed.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 
 import h5py
@@ -477,6 +478,8 @@ def make_optical_sample(outdir, dataset_name='optical', n_events=2, n_files=1,
 # LArTPC: the doraemon production (dprod layout)
 # ---------------------------------------------------------------------------
 
+#: a light label with no row in the label file's interactions
+UNLABELLED_INTERACTION = 7
 EVENT_ID_BASE = 1000      # event ids deliberately unlike positions
 #: steps in no volume, at the start and the end of each entry
 PRODUCTION_OUTSIDE = (2, 1)
@@ -505,7 +508,8 @@ def production_task(i, merge=1):
 
 def make_production_sample(outdir, readout='wire', n_events=3, n_tasks=2,
                            merge=2, n_volumes=2, n_groups=6, seed=0,
-                           empty_volume=True, digitized=True):
+                           empty_volume=True, digitized=True, light=False,
+                           x_offset_mm=0.0):
     """A dprod campaign under ``{outdir}/data``; returns that ``data`` root.
 
     ``n_tasks`` tasks of ``n_events`` events, each task over ``merge``
@@ -535,6 +539,15 @@ def make_production_sample(outdir, readout='wire', n_events=3, n_tasks=2,
     charge reaches a volume inside the readout window: every group and
     dataset is still written, zero-length. ``digitized=False`` (wire): float
     values with no pedestal, as JAXTPC writes without digitization.
+
+    ``light=True`` adds the GOOP stage, one stamped file per edep-sim job::
+
+        goop_<ro>/j000000/goop_<ro>_<task>/sensor_optical/*.h5
+
+    with a ``label_K`` group for each interaction (``vertex_id`` K) and for
+    one the label file does not have (:data:`UNLABELLED_INTERACTION`).
+    ``x_offset_mm``: nominal points moved that far toward the anode and the
+    shift recorded, as pysupera 93123aa does for a pixel readout.
     """
     assert readout in ('wire', 'pixel'), readout
     rng = np.random.default_rng(seed)
@@ -621,7 +634,17 @@ def make_production_sample(outdir, readout='wire', n_events=3, n_tasks=2,
         with h5py.File(j(sup, f'supera_{readout}_{task}.h5'), 'w') as f:
             f.attrs.update(layout='label', readout_type=readout,
                            point_source='deposits')
+            f.create_dataset('events/input', data=(job - job[0]).astype(np.int32))
+            geometry = dict(drift_direction=[-1 if v % 2 == 0 else 1
+                                             for v in range(n_volumes)],
+                            x_offset_mm=x_offset_mm)
+            f.attrs['nominal_geometry'] = json.dumps([geometry] * merge)
             for g, ev in zip(_dprod(f, ids, job, job_event), events):
+                for tab, pos, vol in (('particles', 'first_pos_nominal', 'first_volume'),
+                                      ('particles', 'last_pos_nominal', 'last_volume'),
+                                      ('interactions', 'vertex_nominal', 'vertex_volume')):
+                    dd = np.where(ev[tab][vol] % 2 == 0, -1, 1)
+                    ev[tab][pos][:, 0] += dd * x_offset_mm
                 pg = g.create_group('particles')
                 for c, a in ev['particles'].items():
                     pg.create_dataset(c, data=a)
@@ -637,7 +660,35 @@ def make_production_sample(outdir, readout='wire', n_events=3, n_tasks=2,
                     le = np.array([SUPERA_FRAGMENTS[o][1] == 5 if o >= 0 else False
                                    for o in d['owner']], bool)
                     vg.create_dataset('is_le', data=le)
+        if light:
+            opt = j(data, f'goop_{readout}', 'j000000',
+                    f'goop_{readout}_{task}', 'sensor_optical')
+            os.makedirs(opt, exist_ok=True)
+            for jid in np.unique(job):
+                m = np.flatnonzero(job == jid)
+                _write_light(j(opt, f'optical_{readout}_{jid:04d}.h5'), rng,
+                             ids[m], jid, [events[e]['interactions']['vertex_id']
+                                           for e in m])
     return data
+
+
+def _write_light(path, rng, ids, job, vertex_ids, n_channels=8):
+    with h5py.File(path, 'w') as f:
+        cfg = f.create_group('config')
+        cfg.attrs.update(n_events=len(ids), n_channels=n_channels,
+                         pedestal=100.0, tick_ns=1.0, gain=1.0,
+                         label_key='interaction')
+        ev = f.create_group('dprod/events')
+        ev.attrs['order'] = 'file'
+        ev.create_dataset('event_id', data=np.asarray(ids, np.int64))
+        ev.create_dataset('job_id', data=np.full(len(ids), job, np.int64))
+        ev.create_dataset('job_event', data=np.arange(len(ids)))
+        for e, vids in enumerate(vertex_ids):
+            for k in (*vids, UNLABELLED_INTERACTION):
+                g = f.create_group(f'event_{e:03d}/label_{int(k)}')
+                _write_optical_chunk_group(g, rng, n_channels, 4, 16, 100.0)
+                g.create_dataset('pe_counts', data=rng.integers(
+                    0, 50, size=n_channels).astype(np.int32))
 
 
 def _volume_ranges(n_volumes):

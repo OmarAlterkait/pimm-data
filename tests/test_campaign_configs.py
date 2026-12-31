@@ -75,6 +75,7 @@ def test_lucid_recipes(lucid_data_root, rel, override, required):
 
 def test_optical_label_recipe(optical_data_root):
     ds = _load_train('optical/interaction_discrimination.py',
+                     files=None,
                      data_root=optical_data_root, dataset_name='optical', split='')
     keys, b = _collate(ds)
     assert {'sensor_pmt_id', 'sensor_adc', 'sensor_instance', 'sensor_offset',

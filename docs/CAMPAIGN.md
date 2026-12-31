@@ -115,20 +115,14 @@ per-segment Cherenkov (needs physics-key names); optical waveform model (TBD).
 
 ### Real data roots (verified loading)
 
-JAXTPC: `JAXTPCDataset('/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data', 'wire'|'pixel', tasks=...)`
-(examples: `examples/doraemon/`).
+JAXTPC: `JAXTPCDataset('/sdf/data/neutrino/omara/doraemon_campaigns/prod_doraemon_2026_f3_1M_v2/data', 'wire'|'pixel', tasks=...)`
+(examples: `examples/doraemon/`); its PMT light with `modalities=(..., 'light')`, or alone with
+`OpticalDataset(files=production_files(root, readout)['optical'])`.
 
 | Dataset | `data_root` | `dataset_name` | `split` |
 |---|---|---|---|
 | LUCiD (WAND) | `/sdf/data/neutrino/cjesus/DORAEMON/OLD/SK_like/config_NNNNNN` | `wc` | `''` |
 | LUCiD step view | `/sdf/data/neutrino/omara/wand_sk_like_step/config_NNNNNN` | `wc` | `''` |
-| Optical (label) | `/sdf/data/neutrino/doraemon/optical_test_00_00_02/wire/run_NNNNNNNNNN/sensor_optical` | `test_00_00_02_wire` | `''` |
-
-> Optical layout changed (2026-07): the root now nests `{wire,pixel}/run_*/
-> sensor_optical/` per run (paired with the TPC runs). The flat
-> `test_00_00_02_pixel`-at-root layout this table previously recorded is gone;
-> the toy-run validation below predates the move — re-validate the loader
-> against the new files before relying on it.
 
 `examples/toy_run.py` was run against these (JAXTPC then on the old 1M test
 layout, since replaced). Loaded + ran a toy model end-to-end:

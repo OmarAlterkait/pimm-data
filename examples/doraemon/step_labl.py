@@ -26,7 +26,7 @@ transform = [
         keys=('coord', 'grid_coord', 'segment_motif', 'instance_particle'),
         feat_keys=('coord', 'energy'))}),
 ]
-ds = dataset(ro, modalities=('step',), labels=('pysupera',), split='train', transform=transform)
+ds = dataset(ro, modalities=('step',), labels=('pysupera',), split='demo', transform=transform)
 print(f'{len(ds)} events ({ro}); one event before transforms:')
 _show.event(ds.get_data(0))
 print('a batch of 2 after Voxelize + Collect:')

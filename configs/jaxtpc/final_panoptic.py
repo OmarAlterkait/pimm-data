@@ -6,7 +6,7 @@ points stay as input with class le and, with le_is_stuff (default), no instance.
 
 Data: a dprod campaign's data/ directory (edep-sim step + JAXTPC
 step_deposit + pysupera label; docs/DORAEMON.md), e.g.
-DORAEMON_ROOT=/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data,
+DORAEMON_ROOT=/sdf/data/neutrino/omara/doraemon_campaigns/prod_doraemon_2026_f3_1M_v2/data,
 DORAEMON_READOUT=wire|pixel. Split by task: the last task is val.
 
 Batch after collate (one row per 3 mm voxel): step_coord (N,3) step_grid_coord (N,3) step_feat (N,4)

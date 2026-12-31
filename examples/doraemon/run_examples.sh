@@ -9,7 +9,7 @@ singularity exec -B /sdf,/lscratch /sdf/group/neutrino/images/develop.sif bash -
 set -euo pipefail
 export PYTHONPATH=$REPO/src:$HERE
 cd $HERE
-for ex in step_labl hits_labl step_hits_labl keypoints no_labl; do
+for ex in step_labl hits_labl step_hits_labl keypoints no_labl light; do
   echo \"===== \$ex ($RO)\"
   python \$ex.py $RO
 done

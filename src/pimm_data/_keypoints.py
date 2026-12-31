@@ -46,7 +46,8 @@ Rows (one per keypoint), in the part that hosts them:
 ``keypoint_mom``     (K, 3) momentum at that point, MeV/c (NaN for a vertex;
                      a ``_geometry`` direction: rotations and flips turn it)
 ``keypoint_nominal`` (K, 3) the same point in the readout's nominal drift
-                     frame, mm: where the hits put it
+                     frame, mm: where hits placed at their bin centres
+                     (``pimm_data.pixel_hits_to_mm``) put it
                      (``x - drift_direction * v * t``; pysupera 4.3's
                      ``*_pos_nominal`` / ``vertex_nominal``). Not a
                      ``_geometry`` column: step's transforms leave it.

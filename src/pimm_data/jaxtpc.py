@@ -10,14 +10,17 @@ Per readout (wire or pixel), a campaign's ``data/`` directory holds:
   readout per group) and ``sensor`` (the readout)
 * ``supera_<ro>/`` — per task: pysupera's label file, read when ``labels=``
   or ``keypoints=`` is set
+* ``goop_<ro>/`` — per edep-sim job: GOOP's PMT waveforms (``light``)
 
-Modalities: ``'step'``, ``'sensor'``, ``'hits'``. Returns a **nested** dict::
+Modalities: ``'step'``, ``'sensor'``, ``'hits'``, ``'light'``. Returns a **nested** dict::
 
     {
       'step':   {'coord': (N,3), 'energy': (N,1), 'track_id', 'volume_id',
                  'group', 'in_window', 'charge', 'photons', 'qs', ...},
       'sensor': {'coord': (M,D), 'energy': (M,1), 'plane_id', 'raw', ...},
       'hits':   {'coord': (E,D), 'energy': (E,1), 'plane_id', 'group', ...},
+      'light':  {'pmt_id': (K,), 't0_ns', 'length', 'pe', 'instance',
+                 'adc': (sum of length,), ['instance_interaction': (K,)]},
       'group':  {'volume': (G,), ['fragment': (G,)]},
       # labels= / keypoints= only:
       'particle': {...}, 'interaction': {...},
@@ -36,13 +39,31 @@ import numpy as np
 from .builder import DATASETS
 from ._dataset_base import ShardEventDataset
 from . import _keypoints, _resolve
+from .optical import light_cloud
 from .readers.edepsim_step import EdepSimStepReader
 from .readers.jaxtpc_step_deposit import JAXTPCStepDepositReader
 from .readers.jaxtpc_sensor import JAXTPCSensorReader
 from .readers.jaxtpc_hits import COORDS, WIRE_PLANES, JAXTPCHitsReader
 from .readers.jaxtpc_label import JAXTPCLabelReader
+from .readers.optical_sensor import OpticalSensorReader
 
 log = logging.getLogger(__name__)
+
+def _label_light(light, interaction):
+    """``instance_interaction`` on light: the row of ``interaction`` whose
+    ``vertex_id`` is the chunk's ``instance``, -1 when pysupera has none."""
+    vid = np.asarray(interaction['vertex_id'])
+    gid = light['instance']
+    out = np.full(len(gid), -1, np.int32)
+    if len(vid):
+        order = np.argsort(vid)
+        k = np.minimum(np.searchsorted(vid[order], gid), len(vid) - 1)
+        row = order[k]
+        hit = vid[row] == gid
+        out[hit] = row[hit]
+    light['instance_interaction'] = out[:, None]
+    light['_roles']['instance_interaction'] = ('label', 'instance_interaction', None)
+
 
 # Wire-readout plane types, in canonical order. A plane label is
 # ``volume_{v}_{T}`` (T in WIRE_PLANES) or ``volume_{v}_Pixel``.
@@ -103,11 +124,19 @@ class JAXTPCDataset(ShardEventDataset):
     bucket : str
         Glob pattern over the job buckets (``'j000000'``).
     modalities : tuple[str]
-        Any non-empty subset of ``'step'``, ``'sensor'``, ``'hits'``.
+        Any non-empty subset of ``'step'``, ``'sensor'``, ``'hits'``,
+        ``'light'``. ``light`` is GOOP's PMT waveforms of the same event
+        (paired by ``event_id``), one row per waveform chunk, for the whole
+        detector whatever ``volume`` is; ``instance`` is the interaction's
+        ``vertex_id``. It goes with at least one of the others
+        (:class:`~pimm_data.optical.OpticalDataset` reads light alone). An
+        event is ~200 MB of samples (``adc``).
     volume : int or None
         Load only this volume. ``None`` = all volumes.
     labels : tuple[str], 'all' or None
-        Write these per-point labels on ``step`` / ``hits``. A panoptic level
+        Write these per-point labels on ``step`` / ``hits``; ``light`` takes
+        ``instance_interaction`` (-1: an interaction pysupera does not keep,
+        its charge being outside the readout window). A panoptic level
         name (``'pysupera'`` — pysupera's own target —, ``'fragment'``,
         ``'particle'``, ``'interaction'``, :data:`pimm_data._resolve.LEVELS`)
         stands for that level's class and instance keys. ``'all'``: classes
@@ -166,7 +195,7 @@ class JAXTPCDataset(ShardEventDataset):
     wire_lengths_per_plane : sensor geometry overrides for the dense path.
     """
 
-    VALID_MODALITIES = ('step', 'sensor', 'hits')
+    VALID_MODALITIES = ('step', 'sensor', 'hits', 'light')
     EXTRA_READERS = ('label', 'step_deposit')
 
     def __init__(
@@ -200,15 +229,20 @@ class JAXTPCDataset(ShardEventDataset):
         _require_blosc()
         self._modalities = tuple(modalities)
         self._validate_modalities(self._modalities)
+        if set(self._modalities) == {'light'}:
+            raise ValueError("modalities=('light',): light is paired with a "
+                             "charge modality; OpticalDataset reads it alone")
         self._wire_lengths_per_plane = dict(wire_lengths_per_plane or {})
         if labels is not None:
             labels = _resolve.expand(labels)
             if not {'step', 'hits'} & set(self._modalities) \
-                    and not sensor_group:
+                    and not sensor_group \
+                    and not ('light' in self._modalities
+                             and 'instance_interaction' in labels):
                 raise ValueError(
-                    "labels= labels step or hits points, or sensor cells with "
-                    f"sensor_group=True; modalities={self._modalities} has "
-                    "neither.")
+                    "labels= labels step or hits points, sensor cells with "
+                    "sensor_group=True, or light with 'instance_interaction'; "
+                    f"modalities={self._modalities} has none.")
         elif momentum != 'start':
             raise ValueError("momentum= shapes the momentum label; it needs "
                              "labels=.")
@@ -243,7 +277,8 @@ class JAXTPCDataset(ShardEventDataset):
         # step_deposit: the steps' readout view, and every event's group
         # count (whenever groups are referenced)
         groups = bool({'step', 'hits'} & read) or sensor_group
-        need = sorted(read) + (['step_deposit'] if groups else []) + (
+        need = sorted('optical' if m == 'light' else m for m in read) + (
+            ['step_deposit'] if groups else []) + (
             ['label'] if use_label else [])
         missing = [m for m in need if not files.get(m)]
         if missing:
@@ -252,6 +287,7 @@ class JAXTPCDataset(ShardEventDataset):
 
         self.step_reader = self.step_deposit_reader = None
         self.sensor_reader = self.hits_reader = self.label_reader = None
+        self.light_reader = None
         if volume is not None:
             planes = ([f'volume_{volume}_Pixel'] if readout == 'pixel' else
                       [f'volume_{volume}_{p}' for p in WIRE_PLANES])
@@ -276,6 +312,9 @@ class JAXTPCDataset(ShardEventDataset):
                                                 planes=planes)
         if use_label:
             self.label_reader = JAXTPCLabelReader(files['label'], volume=volume)
+        if 'light' in read:
+            # one file per edep-sim job, not per task: paired by event_id
+            self.light_reader = OpticalSensorReader(files=files['optical'])
 
         self._canonical_reader = (self.step_deposit_reader or self.hits_reader
                                   or self.sensor_reader or self.label_reader)
@@ -287,9 +326,11 @@ class JAXTPCDataset(ShardEventDataset):
                 raise ValueError(f"volume={volume}: the detector has {n_vol}")
         self._build_joint_index(
             source_label=f"JAXTPCDataset({data_root!r}, {readout!r})",
-            exclude=('step',))
+            exclude=('step', 'light'))
         if self.step_reader is not None:
             self._check_step_event_ids()
+        if self.light_reader is not None:
+            self._index_light()
 
         super().__init__(split=readout, data_root=_first_root(data_root),
                          transform=transform, ignore_index=ignore_index,
@@ -297,6 +338,8 @@ class JAXTPCDataset(ShardEventDataset):
         if len(self.data_list) == 0:
             raise ValueError(f"JAXTPCDataset({data_root!r}, {readout!r}, "
                              f"tasks={tasks!r}): no events")
+        if self.light_reader is not None:
+            self._pair_light()
 
     def get_data(self, idx):
         """Load one event as a nested dict (schema: see module docstring)."""
@@ -339,6 +382,9 @@ class JAXTPCDataset(ShardEventDataset):
                 data['step'], self.step_deposit_reader.read_event(real_idx))
         elif self.step_deposit_reader is not None:
             n_groups = self.step_deposit_reader.group_counts(real_idx)
+        if self.light_reader is not None:
+            data['light'] = light_cloud(
+                self.light_reader.read_event(self._light_row(real_idx)), 'light')
 
         self._build_relations(data, label, refs, n_groups)
         if label is not None:
@@ -348,6 +394,8 @@ class JAXTPCDataset(ShardEventDataset):
                     _resolve.resolve_by_group(data, on, self._labels,
                                               momentum=self._momentum,
                                               le_is_stuff=self._le_is_stuff)
+                if 'light' in data and 'instance_interaction' in self._labels:
+                    _label_light(data['light'], data['interaction'])
             if self._keypoints:
                 _keypoints.attach(
                     data, _keypoints.build(data, self._keypoints,
@@ -358,6 +406,47 @@ class JAXTPCDataset(ShardEventDataset):
     # ------------------------------------------------------------------
     # Per-modality builders
     # ------------------------------------------------------------------
+
+    def _index_light(self):
+        """``event_id`` -> the light reader's event index."""
+        r = self.light_reader
+        if r.unreadable:
+            raise ValueError(f"optical files that do not open: "
+                             f"{[r.unreadable_why[i] for i in r.unreadable[:3]]}")
+        ids = []
+        for fi, events in enumerate(r.indices):
+            e = r._shard_meta(fi).get('event_ids')
+            if e is None:
+                raise ValueError(f"{r.h5_files[fi]}: no /dprod/events event_id")
+            ids.append(e[events])
+        ids = np.concatenate(ids)
+        self._light_order = np.argsort(ids, kind='stable')
+        self._light_ids = ids[self._light_order]
+        if (np.diff(self._light_ids) == 0).any():
+            raise ValueError("optical files hold an event_id twice")
+
+    def _light_row(self, real_idx):
+        """The light reader's index of an event (:meth:`_pair_light` made sure
+        there is one)."""
+        e = self._canonical_reader.event_id_of(real_idx)
+        return int(self._light_order[np.searchsorted(self._light_ids, e)])
+
+    def _pair_light(self):
+        """Every event needs its light (``allow_partial``: drop those without)."""
+        r = self._canonical_reader
+        ids = np.concatenate([r._shard_meta(fi)['event_ids'][events]
+                              for fi, events in enumerate(r.indices)])
+        has = np.isin(ids, self._light_ids)
+        lit = [i for i in self.data_list if has[i]]
+        n = len(self.data_list) - len(lit)
+        if not n:
+            return
+        msg = f"{n} of {len(self.data_list)} events have no light in the optical files"
+        if not self._allow_partial or not lit:
+            raise ValueError(msg + "; tasks=campaign_tasks(root, readout, "
+                             "optical=True) lists the tasks that have it")
+        log.warning("%s: dropped", msg)
+        self.data_list = lit
 
     def _check_step_event_ids(self):
         """Every event's edep-sim job must have its step file
