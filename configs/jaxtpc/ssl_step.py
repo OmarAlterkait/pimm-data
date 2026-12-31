@@ -12,7 +12,7 @@ from pimm_data import campaign_tasks
 
 _root = os.environ.get(
     "DORAEMON_ROOT",
-    "/sdf/data/neutrino/omara/doraemon_campaigns/prod_doraemon_2026_f3_1M_v2/data")
+    "/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data")
 _ro = os.environ.get("DORAEMON_READOUT", "wire")
 # split by task (1,000 events each): the last task is val
 _tasks = campaign_tasks(_root, _ro) if os.path.isdir(_root) else []   # complete tasks; the last is val

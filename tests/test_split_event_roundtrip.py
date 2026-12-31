@@ -181,7 +181,7 @@ def test_keypoints_parts(sample):
 def test_optical_wave_row_space(optical_data_root):
     spec = copy.deepcopy(runpy.run_path(os.path.join(
         _REPO, 'configs', 'optical', 'interaction_discrimination.py'))['data']['train'])
-    spec.update(files=None, data_root=optical_data_root, dataset_name='optical', split='')
+    spec.update(data_root=optical_data_root, dataset_name='optical', split='')
     ds = build_dataset(spec)
     _check([ds[i] for i in range(len(ds))])
 

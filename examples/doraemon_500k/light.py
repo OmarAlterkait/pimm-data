@@ -1,6 +1,6 @@
 """hits + light: the charge readout and the PMT waveforms of the same events.
 
-    python examples/doraemon/light.py [wire|pixel]
+    python examples/doraemon_500k/light.py [wire|pixel]
 
 light is GOOP's simulation of the event's photons: one row per waveform chunk (pmt_id,
 t0_ns, length, pe), its samples packed in adc (1 ns ticks, pedestal removed) and counted
@@ -16,8 +16,7 @@ import sys
 import torch
 
 from pimm_data.loader import EventLoader
-from site_doraemon import dataset
-import _show
+from doraemon_500k import dataset
 
 
 def pmt_waveform(b, event, pmt):
@@ -45,11 +44,12 @@ transform = [dict(type='Collect', parts={
                   offset_keys_dict=dict(offset='pmt_id', wave_offset='adc')),
 })]
 ds = dataset(ro, modalities=('hits', 'light'), labels='all', split='demo', transform=transform)
-print(f'{len(ds)} events ({ro}); one event before Collect:')
-_show.event(ds.get_data(0))
+print(f'{len(ds)} events ({ro}, demo split)')
 b = next(iter(EventLoader(ds, batch_size=2, shuffle=True, num_workers=2, seed=0)))
 print('a batch of 2:')
-_show.batch(b)
+for k, v in b.items():
+    if hasattr(v, 'shape'):
+        print(f'    {k:28s} {tuple(v.shape)}')
 charge = set(b['hits_instance_interaction'].ravel().tolist()) - {-1}
 light = set(b['light_instance_interaction'].ravel().tolist()) - {-1}
 print(f'interactions: {len(charge)} with hits, {len(light)} with light, {len(charge & light)} with both')

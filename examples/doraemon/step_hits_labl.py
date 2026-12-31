@@ -26,7 +26,7 @@ transform = [dict(type='Collect', parts={
                      offset_keys_dict=dict(offset='pdg')),
     'interaction': dict(keys=('vertex',), offset_keys_dict=dict(offset='vertex')),
 })]
-ds = dataset(ro, modalities=('step', 'hits'), labels='all', split='demo', transform=transform)
+ds = dataset(ro, modalities=('step', 'hits'), labels='all', split='train', transform=transform)
 print(f'{len(ds)} events ({ro}); one event before Collect:')
 _show.event(ds.get_data(0))
 b = next(iter(EventLoader(ds, batch_size=2, shuffle=True, num_workers=2, seed=0)))

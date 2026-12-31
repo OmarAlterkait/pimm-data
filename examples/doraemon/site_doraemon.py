@@ -1,7 +1,4 @@
-"""The doraemon production at S3DF (500,000 events per readout), read with pimm-data.
-
-prod_doraemon_2026_f3_1M_v2: pysupera labels and GOOP light; its edep-sim and
-JAXTPC files are inherited from prod_doraemon_2026_f3_1M and found through it.
+"""The doraemon_2026_f3_10k production at S3DF, read with pimm-data.
 
 Setup (once):
     pip install --user "git+https://github.com/OmarAlterkait/pimm-data" hdf5plugin
@@ -18,9 +15,6 @@ Use (PYTHONPATH=<pimm-data>/examples/doraemon, or copy this file next to your co
     img = dataset('pixel', modalities=('sensor',), labels=('pysupera',),
                   sensor_group=True)
 
-    # charge, labels and PMT waveforms of the same events (examples/doraemon/light.py)
-    both = dataset('wire', modalities=('hits', 'light'), labels='all')
-
     # wire sensor as dense planes on the GPU, clean ('dense') and with the
     # detector noise and the ADC ('noisy'); batches from pimm_data.EventLoader
     noisy = dataset('wire', modalities=('sensor',), labels=None, noise=True)
@@ -29,9 +23,9 @@ Layout, labels, keypoints, examples and known issues: examples/doraemon/README.m
 docs/DORAEMON.md in the pimm-data repo.
 
 A task (j000000-000004) is 5 edep-sim jobs, 1,000 events. Split is by task: the last
-N_VAL complete tasks are val, the rest train; 'demo' is the first two train tasks
-(indexing all 500 takes minutes, so the examples use it). Only tasks whose files are
-all written are read. Override the location with DORAEMON_ROOT.
+N_VAL complete tasks are val, the rest train. The campaign may still be growing;
+only tasks whose files are all written are read. Override the location with
+DORAEMON_ROOT.
 """
 import os
 
@@ -41,9 +35,8 @@ from pimm_data.detector_transforms import DEFAULT_GEOM
 
 ROOT = os.environ.get(
     'DORAEMON_ROOT',
-    '/sdf/data/neutrino/omara/doraemon_campaigns/prod_doraemon_2026_f3_1M_v2/data')
+    '/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data')
 N_VAL = 5                                  # tasks held out for val
-N_DEMO = 2                                 # train tasks the examples read
 
 
 def tasks(readout='wire'):
@@ -53,8 +46,7 @@ def tasks(readout='wire'):
 
 def split_tasks(readout='wire', split='all'):
     t = tasks(readout)
-    train = t[:-N_VAL]
-    return {'train': train, 'val': t[-N_VAL:], 'all': t, 'demo': train[:N_DEMO]}[split]
+    return {'train': t[:-N_VAL], 'val': t[-N_VAL:], 'all': t}[split]
 
 
 SENSOR_KEYS = ('wire', 'time', 'value', 'plane_gid')
@@ -63,7 +55,7 @@ SENSOR_KEYS = ('wire', 'time', 'value', 'plane_gid')
 def dataset(readout='wire', modalities=('step',), labels='all', split='all',
             dense=False, noise=False, device='cuda', **kw):
     """JAXTPCDataset over this production. readout: 'wire' or 'pixel'. modalities:
-    any of 'step', 'hits', 'sensor', 'light'. labels: 'all', a level ('pysupera', 'fragment',
+    any of 'step', 'hits', 'sensor'. labels: 'all', a level ('pysupera', 'fragment',
     'particle', 'interaction'), keys, or None. kw goes to JAXTPCDataset (transform,
     keypoints, volume, sensor_group, hits_on_sensor_only, ...).
 

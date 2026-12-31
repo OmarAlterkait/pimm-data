@@ -15,7 +15,7 @@ import _show
 transform = [dict(type='Collect', parts={'sensor': dict(
     keys=('coord', 'plane_id', 'segment_motif', 'instance_particle'),
     feat_keys=('coord', 'energy'))})]
-ds = dataset('pixel', modalities=('sensor',), labels=('pysupera',), split='demo',
+ds = dataset('pixel', modalities=('sensor',), labels=('pysupera',), split='train',
              transform=transform, sensor_group=True)
 print(f'{len(ds)} events (pixel); one event before Collect:')
 x = ds.get_data(0)

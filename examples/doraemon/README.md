@@ -4,12 +4,10 @@ The doraemon production format: edep-sim -> JAXTPC wire / pixel -> pysupera, run
 (format: JAXTPC `docs/production/data-formats.md`; loader:
 `docs/DORAEMON.md`). pimm-data reads the files as written.
 
-The campaign is `prod_doraemon_2026_f3_1M_v2`: 500,000 events per readout, 500 tasks. It holds the
-labels and the light; `edepsim/` and `jaxtpc_*/` are inherited from `prod_doraemon_2026_f3_1M`, and
-pimm-data finds them there (`stage_dirs(root)`):
+The campaign being produced is `doraemon_2026_f3_10k`:
 
 ```
-/sdf/data/neutrino/omara/doraemon_campaigns/prod_doraemon_2026_f3_1M_v2/data/
+/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data/
     edepsim/<bucket>/edepsim_j<job>-<job>_step.h5  every Geant4 step (one file per edep-sim job,
                                                 200 events); the readouts share it
     jaxtpc_{wire,pixel}/<bucket>/jaxtpc_{ro}_<task>/
@@ -20,8 +18,6 @@ pimm-data finds them there (`stage_dirs(root)`):
     supera_{wire,pixel}/<bucket>/supera_{ro}_<task>/supera_{ro}_<task>.h5
                         pysupera's label: particles, interactions, per volume fragment_id
                         and is_le per group
-    goop_{wire,pixel}/<bucket>/goop_{ro}_<task>/sensor_optical/*.h5
-                        GOOP's PMT waveforms, one file per edep-sim job
 ```
 
 A task (`j000000-000004`) merges 5 edep-sim jobs (1,000 events); its entries carry
@@ -38,14 +34,16 @@ interaction. A point's labels are its group's.
 - The files are blosc-compressed: h5py needs `hdf5plugin`. The develop image
   (`/sdf/group/neutrino/images/develop.sif`) does not ship it:
   `pip install --user hdf5plugin` once (pimm-data raises a clear error without it).
-- Indexing all 500 tasks takes minutes (about 10 on a cold cache). The examples read two (`split='demo'`).
+- The campaign is still being produced (pixel). `campaign_tasks(root, readout)`
+  lists the tasks whose files are all written; the examples and configs read
+  only those.
 
 ## Run it (S3DF)
 
 `site_doraemon.py` hard-codes the campaign location (override with `DORAEMON_ROOT`). Its
 `dataset(readout, modalities, labels, split, **kw)` returns a `JAXTPCDataset` over the
-complete tasks (every file written), split by task: `'train'`, `'val'` (the last 5), `'all'`,
-`'demo'` (the first 2 train tasks).
+complete tasks (every file written), split by task (the last 5 are val). The campaign is
+still being written: a task appears once its label file exists.
 
 ```bash
 bash examples/doraemon/run_examples.sh wire      # or pixel: every example below
@@ -59,7 +57,6 @@ bash examples/doraemon/run_examples.sh wire      # or pixel: every example below
 | `keypoints.py` | step | `'all'` | particle, fragment and vertex keypoints in 3D |
 | `sensor_labl.py` | sensor (pixel) | `('pysupera',)` | the pixel image with a label per cell (`sensor_group=True`) |
 | `no_labl.py` | step + hits + sensor | none | self-supervised; step and hits still linked by `group` |
-| `light.py` | hits + light | `'all'` | charge and PMT waveforms of the same events, sharing `instance_interaction`; a PMT's summed waveform |
 | `sensor_noise.py` | step + hits + sensor (wire) | `('pysupera',)` | `noise=True`: step and hits with labels, plus the sensor as dense planes on the GPU, clean (`sensor_dense`) and with detector noise and the ADC (`sensor_noisy`) |
 | `plot_sensor_noise.py` | sensor (wire) | none | pictures with JAXTPC's viewer (`visualize_wire_signals`; needs JAXTPC on `PYTHONPATH`): per event the loaded sparse sensor, `dense` and `noisy`, and the busiest wire per plane |
 
@@ -70,7 +67,7 @@ Without the helper:
 
 ```python
 from pimm_data import JAXTPCDataset
-root = '/sdf/data/neutrino/omara/doraemon_campaigns/prod_doraemon_2026_f3_1M_v2/data'
+root = '/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data'
 ds = JAXTPCDataset(root, 'wire', tasks='j00000*',
                    modalities=('step', 'hits'), labels='all', keypoints=('all', 'fragment'))
 ```
@@ -92,7 +89,6 @@ pysupera's target (`DORAEMON_ROOT`, `DORAEMON_READOUT`).
 | `step` | every Geant4 step | `coord` (mm), `energy` (MeV), `track_id`, `dx`, `theta`, `phi`, `p`, `t0_us`; from step_deposit `volume_id` (-1: no volume), `group`, `charge`, `photons` (NaN outside a volume), `in_window` (1: reaches a plane of this readout inside its window); labels |
 | `hits` | hit entries | `coord` ((wire, time) or (py, pz, time)), `energy` (wire: electrons, pixel: electron/us), `plane_id`, `group`; labels |
 | `sensor` | readout | no labels, unless `sensor_group=True` (`group` and labels through it) |
-| `light` | PMT waveform chunks | `pmt_id`, `t0_ns`, `length`, `pe`, `instance` (GOOP's interaction), `adc` (the packed samples); with labels `instance_interaction` |
 | `group` | JAXTPC groups | `volume`, `fragment` (row of `particle`; -1: a group pysupera gave no fragment) |
 | `particle` | pysupera's particles (ids = rows) | `pdg`, `is_primary`, `momentum_*`, `fragment`, `instance`, `fragment_instance`, `parent`, `ancestor`, `interaction`, first / last points, `track_id`, `parent_track_id` |
 | `interaction` | interactions | `vertex`, `reaction`, ... |
@@ -162,7 +158,7 @@ cell (float ties at the threshold, fixed in JAXTPC #27, not in this data);
 collected charge before the field response: they neither sum to the wire
 sensor nor label it.
 
-## Known issues (measured on f3_10k)
+## Known issues (f3_10k)
 
 - **Pixel hits do not sum to the sensor.** A cell's stored entries are those
   above the hits threshold (10, electron/us) plus its largest; smaller ones are

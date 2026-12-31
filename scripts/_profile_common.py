@@ -43,7 +43,7 @@ except ImportError:
 LUCID_DEFAULT_ROOT = '/sdf/data/neutrino/cjesus/DORAEMON/OLD/SK_like/config_000013'
 JAXTPC_DEFAULT_ROOT = os.environ.get(
     'DORAEMON_ROOT',
-    '/sdf/data/neutrino/omara/doraemon_campaigns/prod_doraemon_2026_f3_1M_v2/data')
+    '/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data')
 JAXTPC_DEFAULT_SPLIT = 'j000000-000004'   # one task: 5 edep-sim jobs, 1,000 events
 JAXTPC_READOUT = os.environ.get('DORAEMON_READOUT', 'wire')
 

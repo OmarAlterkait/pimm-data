@@ -7,7 +7,7 @@ reads exactly these files, as written; it reads no other layout.
 ```python
 from pimm_data import JAXTPCDataset
 
-root = '/sdf/data/neutrino/omara/doraemon_campaigns/prod_doraemon_2026_f3_1M_v2/data'
+root = '/sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data'
 ds = JAXTPCDataset(root, 'wire',                  # or 'pixel'
                    tasks='*',                     # task tokens / patterns: the split unit
                    modalities=('step', 'hits'), labels='all',
@@ -36,6 +36,9 @@ is missing always raises. `campaign_tasks(root, readout)` lists the tasks whose
 files are all written (a campaign still running has some that are not).
 Files are blosc-compressed: h5py needs `hdf5plugin`.
 
+**The 500k campaign** (`prod_doraemon_2026_f3_1M_v2`), its split and how to start:
+`examples/doraemon_500k/README.md`.
+
 **Derived campaigns.** A campaign made with dprod `inherit:` (e.g.
 `prod_doraemon_2026_f3_1M_v2`: new labels and optical over the edep-sim and
 JAXTPC stages of `prod_doraemon_2026_f3_1M`) holds only its own stages in its
@@ -57,9 +60,9 @@ packed in `adc` (`Collect(..., offset_keys_dict=dict(offset='pmt_id',
 wave_offset='adc'))`). `instance` is GOOP's interaction (`vertex_id`);
 `labels='all'` adds `instance_interaction`, the id that hits and step carry, -1
 where pysupera has no such interaction (7% of light interactions, 2% of the light,
-in 12 events). An event is about 200 MB of samples and 0.5 s to read. The waveforms
+in 200 events). An event is about 200 MB of samples and 0.5 s to read. The waveforms
 are per true interaction, digitized one by one: sum them per PMT for what a PMT
-sees (`examples/doraemon/light.py`).
+sees (`examples/doraemon_500k/light.py`).
 Light alone: `OpticalDataset(files=production_files(root, ro)['optical'])`.
 `campaign_tasks(root, ro, optical=True)` lists the tasks whose light is written.
 GOOP uses every step: for photons per step to compare with, pass
