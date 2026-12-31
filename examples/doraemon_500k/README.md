@@ -42,8 +42,21 @@ has the same seed, and its events are the first 100,000 of this one.
 ## Know before you use it
 
 - **The path ends in `_v2`.** `prod_doraemon_2026_f3_1M` without it also loads, but with older labels.
+- **Two semantic targets.** `segment_motif` is the class of the particle a point belongs to
+  (pysupera's panoptic target, goes with `instance_particle`). `segment_fragment` is the class of its
+  own fragment (what SPINE trains semantics on), and has to be asked for by name:
+  `labels=('segment_fragment', 'segment_motif')`. They differ on 0.2% of points, but those are 20-24%
+  of Michel points: showers radiated by the Michel electron.
 - **Pixel positions.** `pimm_data.pixel_hits_to_mm` puts hits at their bin centres, the frame of
   `keypoint_nominal`. A hit placed at its raw tick index is half a tick (0.4 mm) off.
+
+  ```python
+  import h5py, json
+  from pimm_data import pixel_hits_to_mm
+  with h5py.File(ds.label_reader.h5_files[0]) as f:      # the same in every file
+      geometry = json.loads(f.attrs['pixel_geometry'])
+  xyz = pixel_hits_to_mm(ds.get_data(0)['hits'], geometry)
+  ```
 - **Steps.** Only those whose charge the readout recorded are loaded. For light studies pass
   `in_window_only=False`: the default leaves out about 7% of the photons.
 - **Light.** About 200 MB and 0.5 s per event. The waveforms are stored per true interaction:
