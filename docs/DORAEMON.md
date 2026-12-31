@@ -36,6 +36,25 @@ is missing always raises. `campaign_tasks(root, readout)` lists the tasks whose
 files are all written (a campaign still running has some that are not).
 Files are blosc-compressed: h5py needs `hdf5plugin`.
 
+**Derived campaigns.** A campaign made with dprod `inherit:` (e.g.
+`prod_doraemon_2026_f3_1M_v2`: new labels and optical over the edep-sim and
+JAXTPC stages of `prod_doraemon_2026_f3_1M`) holds only its own stages in its
+`data/`. `production_files` / `campaign_tasks` / `JAXTPCDataset` read the
+inherited stages from the campaign that made them, as the derived campaign's
+frozen `campaign.yaml` names it (`external_dir`; needs PyYAML), and its own
+stages (the labels) from itself: pass the derived campaign's `data/`. Passing the
+source campaign's `data/` reads the source's older labels. `data_root` may
+also be a list of `data/` directories (the first that has a stage wins);
+`stage_dirs(root)` shows which directory each stage is read from.
+
+**Optical (GOOP, stages 4A/4B).**
+`<root>/goop_<ro>/<bucket>/goop_<ro>_<task>/sensor_optical/*.h5`, one file per
+edep-sim job, `event_NNN` groups stamped by dprod (`/dprod/events`).
+`production_files(root, ro)['optical']` lists them;
+`OpticalDataset(files=...)` reads them; `ds.sensor_reader.event_id_of(i)` is the
+key to the same event's charge readout. `campaign_tasks(root, ro, optical=True)`
+lists the tasks whose light is written too.
+
 Every entry has every `volume_V` and plane group, each with all its datasets
 and attrs; a plane or volume with nothing in it has them zero-length
 (`n_pixels`, `n_entries`, `n_steps` 0). The readers check those counts and

@@ -43,6 +43,11 @@ chunk boundaries in the packed ``adc``)::
               offset_keys_dict=dict(offset='pmt_id', wave_offset='adc'),
           )})])
 
+A dprod campaign's GOOP files (stages 4A/4B, ``event_NNN`` groups stamped
+with ``/dprod/events``): ``files=production_files(root, readout)['optical']``.
+Each event's campaign ``event_id`` (the key to its charge readout) is
+``ds.sensor_reader.event_id_of(ds.data_list[i])``.
+
 Registered in :data:`pimm_data.DATASETS`.
 """
 
@@ -64,7 +69,7 @@ class OpticalDataset(ShardEventDataset):
 
     def __init__(
         self,
-        data_root,
+        data_root=None,
         split='',
         modalities=('sensor',),
         dataset_name='optical',
@@ -75,7 +80,10 @@ class OpticalDataset(ShardEventDataset):
         max_len=-1,
         ignore_index=-1,
         allow_partial=False,
+        files=None,
     ):
+        if data_root is None and files is None:
+            raise ValueError("OpticalDataset: give data_root or files")
         self._modalities = tuple(modalities)
         self._validate_modalities(self._modalities)
         if schema not in self._READERS:
@@ -92,15 +100,17 @@ class OpticalDataset(ShardEventDataset):
         self.sensor_reader = None
         if 'sensor' in self._modalities:
             self.sensor_reader = self._READERS[schema](
-                data_root=self._modality_root('sensor'), split=split,
+                data_root=(self._modality_root('sensor') if data_root
+                           is not None else None), split=split,
                 dataset_name=dataset_name,
-                decode_digitization=decode_digitization)
+                decode_digitization=decode_digitization, files=files)
 
         self._canonical_reader = self.sensor_reader
         self._build_joint_index(source_label=f"OpticalDataset({data_root!r})")
 
         super().__init__(
-            split=split, data_root=data_root,
+            split=split, data_root=data_root if data_root is not None
+            else 'files',
             transform=transform, ignore_index=ignore_index, loop=loop,
         )
 
