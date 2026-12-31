@@ -12,7 +12,16 @@ group, -1: none) and ``is_le``. Output, in pimm-data's names::
 
 (``frag_id`` -> ``fragment``, ``inst_id`` -> ``instance``, ...:
 :data:`LABEL_RENAME`).
+
+**Nominal points.** The ``*_nominal`` columns come out as
+``x - drift_direction * v * t``, the frame of hits placed at their bin centres
+(:func:`pimm_data.pixel_hits_to_mm`). pysupera 93123aa placed pixel hits at the
+lower edge of their tick and moved the nominal points of a pixel file about
+half a tick (0.46 mm) toward the anode to match; it records that shift per input
+(root attr ``nominal_geometry``, ``x_offset_mm``), and the reader takes it off.
 """
+
+import json
 
 import h5py
 import numpy as np
@@ -29,6 +38,10 @@ LABEL_RENAME = {
     'frag_merge_count': 'fragment_merge_count',
     'inst_merge_count': 'instance_merge_count',
 }
+#: table -> (nominal position, its volume) columns
+_NOMINAL = {'particle': (('first_pos_nominal', 'first_volume'),
+                         ('last_pos_nominal', 'last_volume')),
+            'interaction': (('vertex_nominal', 'vertex_volume'),)}
 _ROW_IDS = ('fragment', 'instance', 'fragment_instance', 'fragment_parent',
             'instance_parent', 'parent', 'ancestor')
 
@@ -52,6 +65,7 @@ class JAXTPCLabelReader(ShardReaderBase):
         self.data_root = self.split = ''
         self.dataset_name = 'supera'
         self._init_shards()
+        self._shifts = {}
         for path in self.h5_files:
             with h5py.File(path, 'r') as f:
                 lay = f.attrs.get('layout', b'')
@@ -62,7 +76,42 @@ class JAXTPCLabelReader(ShardReaderBase):
 
     def read_event(self, idx):
         f, event_key = self._locate_event(idx)
-        return read_label(f[event_key], self.volume)
+        out = read_label(f[event_key], self.volume)
+        file_idx, entry = self.locate(idx)
+        if file_idx not in self._shifts:
+            self._shifts[file_idx] = nominal_shifts(f)
+        shifts = self._shifts[file_idx]
+        if shifts is not None:
+            _unshift_nominal(out, shifts[entry])
+        return out
+
+
+def nominal_shifts(f):
+    """(E, V) mm: what pysupera added to a nominal point's x, per entry (row)
+    and volume. None when the file records no shift."""
+    g = f.attrs.get('nominal_geometry')
+    if g is None:
+        return None
+    g = json.loads(g)
+    if isinstance(g, dict) or not any(x and x.get('x_offset_mm') for x in g):
+        return None               # one geometry for the file: no shift existed
+    n_vol = max(len(x['drift_direction']) for x in g if x)
+    per_input = np.zeros((len(g), n_vol))
+    for i, x in enumerate(g):
+        if x:
+            per_input[i] = np.asarray(x['drift_direction']) * x['x_offset_mm']
+    return per_input[f['events/input'][()]]
+
+
+def _unshift_nominal(out, shift):
+    for table, columns in _NOMINAL.items():
+        for pos, vol in columns:
+            t = out.get(table, {})
+            if pos not in t:
+                continue
+            v = np.asarray(t[vol])
+            ok = v >= 0
+            t[pos][ok, 0] -= shift[v[ok]].astype(t[pos].dtype)
 
 
 def read_label(evt, volume=None):

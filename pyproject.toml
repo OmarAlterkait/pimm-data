@@ -11,6 +11,7 @@ dependencies = [
     "h5py",
     "hdf5plugin",  # blosc/zstd/lz4 HDF5 filters — required to read JAXTPC
                    # production output (default codec is blosc-zstd)
+    "pyyaml",      # a derived dprod campaign's campaign.yaml (jaxtpc.stage_dirs)
     "scipy",       # transform.py imports scipy{,.ndimage,.interpolate,.stats}
                    # and scipy.spatial.cKDTree at MODULE scope, and __init__.py
                    # imports transform — so `import pimm_data` raises

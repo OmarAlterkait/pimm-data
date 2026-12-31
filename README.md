@@ -44,6 +44,9 @@ print(sample["step"].keys())     # coord, energy, track_id, group, in_window, se
 The doraemon production (dprod: edep-sim, JAXTPC, pysupera): `docs/DORAEMON.md`,
 runnable examples in `examples/doraemon/`.
 
+The newest campaign, 500,000 events per readout with PMT light:
+`examples/doraemon_500k/`.
+
 ### Load a LUCiD dataset
 
 ```python

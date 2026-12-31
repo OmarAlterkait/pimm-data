@@ -60,7 +60,7 @@ def test_matrix(jaxtpc_data_root, mods, labels):
 
 
 @pytest.mark.parametrize('kw,match', [
-    (dict(modalities=('sensor',), labels='segment_motif'), 'neither'),
+    (dict(modalities=('sensor',), labels='segment_motif'), 'has none'),
     (dict(modalities=('step', 'labl')), 'Unknown'),
     (dict(modalities=()), 'empty'),
     (dict(modalities=('step',), labels='motif'), 'labels='),

@@ -119,7 +119,14 @@ The same point in the readout's **nominal drift frame**, where the hits put it
 (pysupera format 4.3's `*_pos_nominal`, `vertex_nominal`):
 
 - `keypoint_nominal` (K, 3), mm: `x - drift_direction * v * t`, y and z
-  unchanged. NaN where not valid.
+  unchanged. NaN where not valid. It lines up with hits placed at their bin
+  centres on all three axes, as `pimm_data.pixel_hits_to_mm` places them (0.06 mm
+  along the drift on pixel, the response's timing); a hit placed at
+  its raw tick index is half a tick (0.4 mm) off. pysupera 93123aa wrote the
+  pixel points 0.46 mm toward the anode, for hits at the raw tick index; the
+  label reader takes that recorded shift off (`x_offset_mm` in the file's
+  `nominal_geometry`). The `particle` / `interaction` tables' `*_nominal`
+  columns are the same.
 - `keypoint_volume` (K, 1): the volume of the true position (-1: none).
 - `keypoint_valid` (K, 1) bool: pysupera's status is ok (0). False for a point
   outside every volume or without a position.
