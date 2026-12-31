@@ -98,8 +98,8 @@ class OpticalDataset(ShardEventDataset):
         allow_partial=False,
         files=None,
     ):
-        if data_root is None and files is None:
-            raise ValueError("OpticalDataset: give data_root or files")
+        if (data_root is None) == (files is None):
+            raise ValueError("OpticalDataset: give data_root or files, one of them")
         self._modalities = tuple(modalities)
         self._validate_modalities(self._modalities)
         if schema not in self._READERS:

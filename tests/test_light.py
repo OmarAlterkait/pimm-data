@@ -111,3 +111,9 @@ def test_the_recorded_pixel_shift_is_taken_off(tmp_path):
             np.testing.assert_allclose(x[t][c], y[t][c], atol=1e-3)
         n += int(x['keypoint']['valid'].sum())
     assert n
+
+
+def test_files_and_data_root_are_exclusive(campaign):
+    root, ro = campaign
+    with pytest.raises(ValueError, match='one of them'):
+        OpticalDataset(data_root=root, files=production_files(root, ro)['optical'])
